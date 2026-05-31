@@ -1,0 +1,8 @@
+# macOS
+.DS_Store
+
+# Claude Code project data (keep private)
+.claude/
+
+# Local backup copies (history in git serves as backups)
+index-backup-*.html

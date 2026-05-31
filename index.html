@@ -1,0 +1,2379 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <!-- Lock the zoom so a tap can only mean "jump" on phones -->
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <title>Daisy — Lost in Victoria</title>
+  <style>
+    /* Clean dark-neutral page so the game box is the clear focus */
+    html, body {
+      margin: 0;
+      height: 100%;
+      overflow: hidden;                 /* no page scrolling during play */
+      background: #1b1e24;
+    }
+    body {
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      font-family: Arial, Helvetica, sans-serif;
+      /* Kill mobile gesture defaults so a tap ONLY jumps */
+      touch-action: none;
+      -webkit-user-select: none;
+      user-select: none;
+      -webkit-touch-callout: none;
+      overscroll-behavior: none;
+    }
+    /* The game canvas is where everything is drawn. JS sizes it to fit the
+       screen (preserving the 960:440 shape); the bitmap stays 960x440. */
+    canvas {
+      display: block;
+      background: #87CEEB;
+      border: 3px solid #3a3f4a;
+      border-radius: 10px;
+      box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+      touch-action: none;
+    }
+  </style>
+</head>
+<body>
+  <canvas id="game" width="960" height="440"></canvas>
+
+  <script>
+    // ---- Setup ----
+    // Grab the canvas and its "drawing context" (the thing we paint shapes on)
+    const canvas = document.getElementById("game");
+    const ctx = canvas.getContext("2d");
+
+    const GROUND_Y = 380;   // the y-position of the ground line
+    const JUMP_POWER = -18; // how hard she pushes up when jumping (negative = up)
+
+    // She rises with lighter gravity and falls with slightly heavier
+    // gravity. Keeping the two values close gives a higher, floatier jump
+    // with gentle hang time; a big gap would make her drop like a brick.
+    const RISE_GRAVITY = 1.1; // while moving up (higher = less floaty)
+    const FALL_GRAVITY = 1.5; // while coming down
+
+    // --- Speed ramp (the two knobs to tune pacing) ---
+    // START_SPEED: how fast the world scrolls at the very beginning.
+    //   Lower = slower, more relaxed opening. Higher = busier from the start.
+    // ACCELERATION: how much the speed grows each frame (~60 frames/second),
+    //   so it adds roughly ACCELERATION * 60 to the speed every second.
+    //   Bigger = ramps up to frantic sooner; smaller = stays gentle longer.
+    const START_SPEED = 5.5;  // scroll speed at the start
+    const MAX_SPEED = 15;     // top scroll speed, reached by the end of the level
+
+    // --- Level length & scoring ---
+    const LEVEL_SECONDS = 100;  // survive this long (seconds) to finish James Bay
+    const SLOWDOWN_SECONDS = 8; // ease the scroll speed down over the final few seconds
+    const STARTING_LIVES = 1;   // lives at the start of a run
+    const MAX_LIVES = 5;        // most lives you can stock up by collecting hearts
+    const LIFE_PENALTY = 0.25;   // each life lost cuts the final score by 25%
+    const SCORE_MULTIPLIER = 10; // scales the final score up (room for more modifiers later)
+    const PICKUP_INTERVAL = 4800; // frames between extra-life hearts (~80s; bigger = rarer)
+    const DEATH_FREEZE = 12;     // frames of brief pause the moment Daisy is hit
+
+    // --- Obstacle spacing (the "breathing room" knobs) ---
+    // Gaps are measured in frames (~60/sec). Because the gaps AND the jump
+    // are both frame-based, keeping the minimum gap comfortably above the
+    // jump's air time means there's always room to land and jump again —
+    // so the game stays survivable at every speed.
+    //   Smaller = tighter/harder · Larger = more breathing room.
+    const SPAWN_MIN = 54;   // fewest frames between obstacles (more crowded)
+    const SPAWN_MAX = 92;   // most frames between obstacles
+
+    // The James Bay obstacle types. "weight" sets how often each appears
+    // (bigger = more common); cars are deliberately rare.
+    //   tourists = harmless (run through) · dog = lethal on touch
+    //   carriage/car = platforms (stand on the roof, sides are lethal)
+    //   senior = stomp the head to defeat, sides are lethal
+    const OBSTACLE_TYPES = [
+      { key: "tourists",  width: 60,  height: 70,  weight: 3 },
+      { key: "dogwalker", width: 64,  height: 70,  weight: 2 }, // person walking a dog (harmless)
+      { key: "dog",       width: 40,  height: 30,  weight: 4 }, // stompable
+      { key: "senior",    width: 34,  height: 64,  weight: 3 }, // stompable
+      { key: "carriage",  width: 150, height: 115, weight: 3 }, // tall: mount, then hop off
+      { key: "car",       width: 120, height: 64,  weight: 1 }  // rare; varies in colour & speed
+    ];
+    const OBSTACLE_WEIGHT_TOTAL = 3 + 2 + 4 + 3 + 3 + 1;
+
+    const DOG_COLORS = ["#2b2b2b", "#7a5230"]; // black or brown (clear against the background)
+    const DOGWALKER_COATS = ["#5aa0c0", "#c0533f", "#4caa72", "#8a6ec2", "#e0a13a"]; // varied coats
+    const DOGWALKER_DOGS = ["#6b5030", "#2b2b2b", "#caa15a", "#9a9a9a"];              // varied dogs
+    const CAR_COLORS = ["#d64545", "#3a78c2", "#e0b13a", "#4caa72", "#9b6ec2"];
+    const SENIOR_BOUNCE = -10; // how high Daisy bounces after stomping a senior
+
+    // --- Ground elevation (gentle rolling terrain) ---
+    // The surface height is a slow sum of sine waves; small amplitude keeps
+    // it a "slight" challenge. Bigger GROUND_AMP = hillier.
+    const GROUND_AMP = 7;
+
+    // --- Parallax background & sky decoration ---
+    const BG_FAR = 0.25;  // cherry-blossom/house layer scroll factor
+    const BG_MID = 0.5;   // distant road + cars layer scroll factor
+    const THEME_FADE_SECONDS = 3; // how long the James Bay scenery fades in
+    const SEAGULL_INTERVAL = 260; // avg frames between seagulls (occasional)
+    const CROW_INTERVAL = 850;    // avg frames between crows (rarer)
+
+    // The levels shown on the Victoria map. Only James Bay is playable now;
+    // the others can be highlighted but show "not available" if chosen.
+    const MAP_LEVELS = [
+      { name: "Chinatown",        fx: 0.62, fy: 0.12, available: false },
+      { name: "Government St",    fx: 0.57, fy: 0.26, available: false },
+      { name: "Wharf St",         fx: 0.49, fy: 0.37, available: false },
+      { name: "Inner Harbour",    fx: 0.19, fy: 0.37, available: false },
+      { name: "Beacon Hill Park", fx: 0.75, fy: 0.68, available: false },
+      { name: "Dallas Rd",        fx: 0.52, fy: 0.78, available: false },
+      { name: "James Bay",        fx: 0.24, fy: 0.66, available: true }
+    ];
+    const JAMES_BAY_INDEX = 6; // James Bay's slot in MAP_LEVELS (the default pick)
+
+    // The game can be in one of these "screens":
+    //   "start"    = the splash screen, before playing
+    //   "map"      = the level map of Victoria, with James Bay selected
+    //   "intro"    = the little cutscene that plays before each game
+    //   "playing"  = the game is running
+    //   "gameover" = she crashed, showing the score
+    //   "complete" = she survived to the end — the win screen
+    let gameState = "start";
+
+    // The intro cutscene plays for INTRO_END frames (~60 frames per second).
+    // introTimer counts up from 0 while it plays.
+    let introTimer = 0;
+    const INTRO_END = 150;
+
+    // Daisy the corgi. x,y is the top-left corner of her bounding box.
+    const daisy = {
+      x: 80,
+      y: GROUND_Y - 40,
+      width: 56,
+      height: 40,
+      velocityY: 0,       // how fast she's moving up/down
+      onGround: true,
+      jumpsLeft: 2         // how many jumps she has left (2 = double-jump)
+    };
+
+    // Obstacles she has to jump over
+    let obstacles = [];
+    let pickups = [];   // extra-life hearts floating in the air to collect
+    let bonusPoints = 0;  // points from stomping enemies (added to the final score)
+    let coins = [];       // gold coins that pop up when an enemy is stomped
+    let gameSpeed = START_SPEED; // how fast the world scrolls left (grows over time)
+    let score = 0;
+    let frameCount = 0;
+    let uiTick = 0; // an always-counting clock, used for menu animations
+
+    // Per-run state for the timer, lives, and scoring
+    let lives = STARTING_LIVES;
+    let livesLost = 0;     // hits survived this run (drives the score penalty)
+    let runStart = 0;      // timestamp (ms) when this run began
+    let elapsed = 0;       // seconds survived so far this run
+    let invulnUntil = 0;   // timestamp (ms) until which Daisy can't be hit again
+
+    // Death/respawn animation state (the dramatic hit sequence)
+    let dying = false;
+    let deathPhase = "";   // "freeze" -> "fall" -> "respawn"
+    let deathTimer = 0;
+    let deathSpin = 0;     // rotation while she tumbles
+    let deathFatal = false; // true when she's out of lives (game over after the fall)
+
+    let completeAt = 0;                   // timestamp (ms) the win screen appeared
+    let nextSpawn = 0;                    // frameCount at which to spawn the next obstacle
+    let selectedLevel = JAMES_BAY_INDEX;  // which level is highlighted on the map
+    let mapMsgUntil = 0;                  // timestamp (ms) until which the map message shows
+
+    let worldX = 0;          // total distance scrolled (drives terrain + parallax)
+    let birds = [];          // seagulls and crows flying by
+    let nextSeagull = 0;     // frameCount for the next seagull
+    let nextCrow = 0;        // frameCount for the next crow
+
+    // ---- Music: a simple lively chiptune, synthesized with Web Audio ----
+    // (No audio file needed — we generate the notes, so it stays one .html.)
+    let audioCtx = null, masterGain = null, musicOn = false, noteStep = 0, nextNoteTime = 0;
+    const TEMPO = 150, BEAT = 60 / TEMPO, EIGHTH = BEAT / 2;
+    let activeTrack = "";
+    const NOTE = {
+      R: 0,
+      A2: 110, B2: 123.47,
+      C3: 130.81, D3: 146.83, E3: 164.81, F3: 174.61, G3: 196, A3: 220, B3: 246.94,
+      C4: 261.63, D4: 293.66, E4: 329.63, F4: 349.23, G4: 392, A4: 440, B4: 493.88,
+      C5: 523.25, D5: 587.33, E5: 659.25, F5: 698.46, G5: 783.99, A5: 880
+    };
+
+    // A different little tune per screen. Each loops by its own length.
+    const TRACK_GAME = {
+      name: "game", wave: "square",
+      melody: [
+        NOTE.C5, NOTE.E5, NOTE.G5, NOTE.E5, NOTE.C5, NOTE.E5, NOTE.G5, NOTE.A5,
+        NOTE.G5, NOTE.E5, NOTE.C5, NOTE.E5, NOTE.D5, NOTE.B4, NOTE.G4, NOTE.R,
+        NOTE.F5, NOTE.E5, NOTE.D5, NOTE.C5, NOTE.D5, NOTE.E5, NOTE.C5, NOTE.A4,
+        NOTE.G4, NOTE.C5, NOTE.E5, NOTE.D5, NOTE.C5, NOTE.G4, NOTE.C5, NOTE.R
+      ],
+      bass: [
+        NOTE.C3, NOTE.C3, NOTE.C3, NOTE.C3, NOTE.G3, NOTE.G3, NOTE.G3, NOTE.G3,
+        NOTE.F3, NOTE.F3, NOTE.F3, NOTE.F3, NOTE.G3, NOTE.G3, NOTE.C3, NOTE.C3
+      ]
+    };
+    const TRACK_TITLE = { // gentle, storybook
+      name: "title", wave: "triangle",
+      melody: [
+        NOTE.C5, NOTE.R, NOTE.E5, NOTE.R, NOTE.G5, NOTE.R, NOTE.E5, NOTE.R,
+        NOTE.A4, NOTE.R, NOTE.C5, NOTE.R, NOTE.E5, NOTE.R, NOTE.R, NOTE.R,
+        NOTE.D5, NOTE.R, NOTE.F5, NOTE.R, NOTE.E5, NOTE.R, NOTE.C5, NOTE.R,
+        NOTE.G4, NOTE.R, NOTE.C5, NOTE.E5, NOTE.D5, NOTE.R, NOTE.R, NOTE.R
+      ],
+      bass: [NOTE.C3, NOTE.C3, NOTE.A3, NOTE.A3, NOTE.F3, NOTE.F3, NOTE.G3, NOTE.G3]
+    };
+    const TRACK_OVER = { // somber, descending minor
+      name: "over", wave: "triangle",
+      melody: [
+        NOTE.A4, NOTE.R, NOTE.G4, NOTE.R, NOTE.F4, NOTE.R, NOTE.E4, NOTE.R,
+        NOTE.D4, NOTE.R, NOTE.R, NOTE.R, NOTE.E4, NOTE.R, NOTE.R, NOTE.R
+      ],
+      bass: [NOTE.A2, NOTE.A2, NOTE.F3, NOTE.F3, NOTE.D3, NOTE.D3, NOTE.E3, NOTE.E3]
+    };
+    const TRACK_WIN = { // triumphant ascending fanfare
+      name: "win", wave: "square",
+      melody: [
+        NOTE.G4, NOTE.C5, NOTE.E5, NOTE.G5, NOTE.G5, NOTE.R, NOTE.E5, NOTE.G5,
+        NOTE.A5, NOTE.R, NOTE.G5, NOTE.R, NOTE.C5, NOTE.E5, NOTE.G5, NOTE.R
+      ],
+      bass: [NOTE.C3, NOTE.C3, NOTE.G3, NOTE.G3, NOTE.F3, NOTE.F3, NOTE.G3, NOTE.G3]
+    };
+
+    function currentTrack() {
+      if (gameState === "gameover") return TRACK_OVER;
+      if (gameState === "complete") return TRACK_WIN;
+      if (gameState === "playing" || gameState === "intro") return TRACK_GAME;
+      return TRACK_TITLE; // start / map
+    }
+
+    function initAudio() {
+      if (audioCtx) { if (audioCtx.state === "suspended") audioCtx.resume(); return; }
+      const AC = window.AudioContext || window.webkitAudioContext;
+      if (!AC) return;
+      audioCtx = new AC();
+      masterGain = audioCtx.createGain();
+      masterGain.gain.value = musicOn ? 0.5 : 0; // muted by default
+      masterGain.connect(audioCtx.destination);
+      nextNoteTime = audioCtx.currentTime + 0.1;
+      noteStep = 0;
+      setInterval(musicScheduler, 40); // keeps the loop fed with notes
+    }
+
+    function playTone(time, freq, dur, type, vol) {
+      if (!freq) return;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.type = type;
+      osc.frequency.setValueAtTime(freq, time);
+      osc.connect(g); g.connect(masterGain);
+      g.gain.setValueAtTime(0.0001, time);
+      g.gain.exponentialRampToValueAtTime(vol, time + 0.012);
+      g.gain.exponentialRampToValueAtTime(0.0001, time + dur);
+      osc.start(time);
+      osc.stop(time + dur + 0.03);
+    }
+
+    function musicScheduler() {
+      if (!audioCtx) return;
+      const tr = currentTrack();
+      if (tr.name !== activeTrack) { activeTrack = tr.name; noteStep = 0; } // restart cleanly on a new screen
+      while (nextNoteTime < audioCtx.currentTime + 0.12) {
+        playTone(nextNoteTime, tr.melody[noteStep % tr.melody.length], EIGHTH * 0.95, tr.wave, 0.16);
+        if (noteStep % 2 === 0 && tr.bass.length) {
+          playTone(nextNoteTime, tr.bass[(noteStep / 2) % tr.bass.length], BEAT * 0.9, "triangle", 0.2);
+        }
+        nextNoteTime += EIGHTH;
+        noteStep++;
+      }
+    }
+
+    // Short sound effects (jump / death). Routed through masterGain, so the
+    // mute toggle silences them too — and they're muted by default.
+    function playSfx(kind) {
+      if (!audioCtx) return;
+      const t = audioCtx.currentTime;
+      const osc = audioCtx.createOscillator();
+      const g = audioCtx.createGain();
+      osc.connect(g); g.connect(masterGain);
+      if (kind === "jump") {
+        osc.type = "square";
+        osc.frequency.setValueAtTime(420, t);
+        osc.frequency.exponentialRampToValueAtTime(840, t + 0.12);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.22, t + 0.01);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.16);
+        osc.start(t); osc.stop(t + 0.18);
+      } else { // death
+        osc.type = "sawtooth";
+        osc.frequency.setValueAtTime(520, t);
+        osc.frequency.exponentialRampToValueAtTime(90, t + 0.5);
+        g.gain.setValueAtTime(0.0001, t);
+        g.gain.exponentialRampToValueAtTime(0.28, t + 0.02);
+        g.gain.exponentialRampToValueAtTime(0.0001, t + 0.55);
+        osc.start(t); osc.stop(t + 0.6);
+      }
+    }
+
+    function toggleMute() {
+      musicOn = !musicOn;
+      if (masterGain && audioCtx) {
+        masterGain.gain.setTargetAtTime(musicOn ? 0.5 : 0, audioCtx.currentTime, 0.05);
+      }
+    }
+
+    // High score: read it from the browser's storage (or 0 if none saved yet).
+    // localStorage keeps the value even after you close the tab. (New key,
+    // because scoring changed from frame-count to seconds-survived.)
+    let highScore = Number(localStorage.getItem("daisyBestScore")) || 0;
+
+    // ---- Controls ----
+    document.addEventListener("keydown", function (e) {
+      // Music starts on the first key press (browsers require a gesture)
+      initAudio();
+
+      // M toggles the music on/off
+      if (e.code === "KeyM") { toggleMute(); return; }
+
+      // Arrow keys: choose a level on the map screen
+      if (gameState === "map" && (e.code === "ArrowLeft" || e.code === "ArrowRight" ||
+                                  e.code === "ArrowUp" || e.code === "ArrowDown")) {
+        e.preventDefault();
+        const n = MAP_LEVELS.length;
+        const forward = (e.code === "ArrowRight" || e.code === "ArrowDown");
+        selectedLevel = (selectedLevel + (forward ? 1 : n - 1)) % n;
+        mapMsgUntil = 0; // moving the cursor clears any "not available" note
+        return;
+      }
+
+      if (e.code === "Space") {
+        e.preventDefault(); // stop the page from scrolling
+        pressAction();
+      }
+    });
+
+    // The shared "press" action — used by SPACE, a mouse click, and a touch
+    // tap, so the game plays identically on desktop and phone.
+    function pressAction() {
+      if (gameState === "start") {
+        gameState = "map";               // title screen -> show the level map
+        selectedLevel = JAMES_BAY_INDEX; // default the cursor to James Bay
+        mapMsgUntil = 0;
+      } else if (gameState === "map") {
+        if (MAP_LEVELS[selectedLevel].available) {
+          beginIntro();                  // James Bay -> into the cutscene
+        } else {
+          mapMsgUntil = performance.now() + 1600; // briefly show "not available"
+        }
+      } else if (gameState === "gameover") {
+        beginIntro();
+      } else if (gameState === "complete") {
+        // ignore the first second so a stray jump-press doesn't skip it
+        if (performance.now() - completeAt > 1000) {
+          gameState = "map";             // win screen -> back to level select
+          selectedLevel = JAMES_BAY_INDEX;
+          mapMsgUntil = 0;
+        }
+      } else if (gameState === "intro") {
+        startGame(); // skip the cutscene
+      } else if (gameState === "playing") {
+        // Double-jump: allowed as long as she has jumps left
+        if (daisy.jumpsLeft > 0) {
+          daisy.velocityY = JUMP_POWER;
+          daisy.onGround = false;
+          daisy.jumpsLeft--;
+          playSfx("jump");
+        }
+      }
+    }
+
+    // Tap anywhere (touch) or click (mouse) does the same as pressing SPACE.
+    function onPress(e) {
+      if (e.cancelable) e.preventDefault(); // block tap-zoom / scroll on phones
+      initAudio();                          // first gesture also unlocks audio
+      pressAction();
+    }
+    window.addEventListener("pointerdown", onPress, { passive: false });
+
+    // ---- Responsive sizing ----
+    // Scale the canvas with CSS (the 960x440 bitmap is unchanged) to the
+    // largest 960:440 rectangle that fits the screen, centred on the dark bg.
+    function fitCanvas() {
+      const ar = 960 / 440;
+      const availW = window.innerWidth - 8;   // small allowance for the border
+      const availH = window.innerHeight - 8;
+      let cw = availW, ch = cw / ar;
+      if (ch > availH) { ch = availH; cw = ch * ar; }
+      canvas.style.width = Math.round(cw) + "px";
+      canvas.style.height = Math.round(ch) + "px";
+    }
+    window.addEventListener("resize", fitCanvas);
+    window.addEventListener("orientationchange", fitCanvas);
+    fitCanvas();
+
+    // ---- Game logic ----
+    // Weighted random obstacle type (cars are rare, etc.)
+    function pickType() {
+      let r = Math.random() * OBSTACLE_WEIGHT_TOTAL;
+      for (let i = 0; i < OBSTACLE_TYPES.length; i++) {
+        r -= OBSTACLE_TYPES[i].weight;
+        if (r < 0) return OBSTACLE_TYPES[i];
+      }
+      return OBSTACLE_TYPES[0];
+    }
+
+    function spawnObstacle() {
+      const t = pickType();
+      const o = { type: t.key, width: t.width, height: t.height, x: canvas.width };
+
+      if (t.key === "tourists") {
+        o.count = 1 + Math.floor(Math.random() * 4); // 1–4 (sometimes a lone tourist)
+        o.width = o.count * 26 + 10;
+        o.vx = 0; o.action = "walk"; o.actionUntil = 0;
+      } else if (t.key === "dogwalker") {
+        o.coat = DOGWALKER_COATS[Math.floor(Math.random() * DOGWALKER_COATS.length)];
+        o.dogColor = DOGWALKER_DOGS[Math.floor(Math.random() * DOGWALKER_DOGS.length)];
+        o.running = Math.random() < 0.18; // only occasionally out for a run
+        o.speedFactor = o.running ? (1.15 + Math.random() * 0.35) : (0.65 + Math.random() * 0.25);
+        o.phase = Math.random() * 6.28;   // leg-animation offset
+      } else if (t.key === "dog") {
+        o.color = DOG_COLORS[Math.floor(Math.random() * DOG_COLORS.length)];
+        o.dir = Math.random() < 0.5 ? -1 : 1; // facing/pacing direction
+        o.paceUntil = 0;                       // when it next turns around
+        o.alive = true; o.deadTimer = 0;       // can be stomped, like seniors
+      } else if (t.key === "senior") {
+        o.alive = true; o.deadTimer = 0;
+      } else if (t.key === "car") {
+        o.color = CAR_COLORS[Math.floor(Math.random() * CAR_COLORS.length)];
+        o.width = 100 + Math.floor(Math.random() * 50); // varies in size
+        o.speedFactor = 1.2 + Math.random() * 0.8;       // varies in speed (zips by)
+      }
+
+      o.y = groundY(o.x) - o.height;
+      obstacles.push(o);
+    }
+
+    // Tourists amble slowly and sometimes stop to take a photo or turn around.
+    function updateTourist(o) {
+      if (frameCount >= o.actionUntil) {
+        const r = Math.random();
+        if (r < 0.4) { o.action = "stop"; o.vx = 0; }          // stop & take a photo
+        else if (r < 0.7) { o.action = "walk"; o.vx = -0.6; }  // amble left
+        else { o.action = "walk"; o.vx = 0.6; }                // amble right
+        o.actionUntil = frameCount + 60 + Math.floor(Math.random() * 90); // 1–2.5s
+      }
+      o.x += o.vx; // a slow drift on top of the world's scroll
+    }
+
+    // ---- Birds flying by (decorative) ----
+    function spawnBird(kind) {
+      const fromLeft = Math.random() < 0.4;
+      const speed = (kind === "crow" ? 2.2 : 1.6) + Math.random() * 1.4;
+      birds.push({
+        kind: kind,
+        x: fromLeft ? -30 : canvas.width + 30,
+        y: 40 + Math.random() * 150,
+        vx: fromLeft ? speed : -speed,
+        bob: Math.random() * 6.28
+      });
+    }
+
+    function updateBirds() {
+      for (let i = 0; i < birds.length; i++) {
+        birds[i].x += birds[i].vx;
+        birds[i].y += Math.sin((frameCount + birds[i].bob * 10) * 0.08) * 0.5;
+      }
+      birds = birds.filter(function (b) { return b.x > -40 && b.x < canvas.width + 40; });
+    }
+
+    // An extra-life heart, floating at a height Daisy has to jump to reach.
+    function spawnPickup() {
+      pickups.push({
+        x: canvas.width,
+        y: GROUND_Y - 95,
+        width: 22,
+        height: 20,
+        collected: false
+      });
+    }
+
+    function beginIntro() {
+      gameState = "intro";
+      introTimer = 0;
+    }
+
+    function startGame() {
+      obstacles = [];
+      pickups = [];
+      bonusPoints = 0;
+      coins = [];
+      daisy.y = GROUND_Y - daisy.height;
+      daisy.velocityY = 0;
+      daisy.onGround = true;
+      daisy.jumpsLeft = 2;
+      gameSpeed = START_SPEED;
+      score = 0;
+      frameCount = 0;
+      lives = STARTING_LIVES;
+      livesLost = 0;
+      elapsed = 0;
+      runStart = performance.now(); // real-world clock, for the 2-minute timer
+      invulnUntil = 0;
+      dying = false;
+      deathPhase = "";
+      deathTimer = 0;
+      deathSpin = 0;
+      deathFatal = false;
+      nextSpawn = 60; // first obstacle about a second in
+      worldX = 0;
+      birds = [];
+      nextSeagull = 120;
+      nextCrow = 500;
+      gameState = "playing";
+    }
+
+    // ---- Rolling ground terrain ----
+    // The surface height at a given on-screen x. worldX scrolls it left so
+    // the same hills move past Daisy (who stays at a fixed x).
+    function groundY(screenX) {
+      const d = worldX + screenX;
+      const e = GROUND_AMP * 0.7 * Math.sin(d * 0.011) +
+                GROUND_AMP * 0.3 * Math.sin(d * 0.027 + 1.3);
+      return GROUND_Y - e;
+    }
+
+    // Check if two rectangles overlap (Daisy vs an obstacle)
+    function isColliding(a, b) {
+      return (
+        a.x < b.x + b.width &&
+        a.x + a.width > b.x &&
+        a.y < b.y + b.height &&
+        a.y + a.height > b.y
+      );
+    }
+
+    function update() {
+      uiTick++; // keeps menu animations (like the map's glow) moving
+
+      // While the cutscene plays, just advance its timer. When it
+      // finishes, the real game begins.
+      if (gameState === "intro") {
+        introTimer++;
+        if (introTimer >= INTRO_END) startGame();
+        return;
+      }
+
+      if (gameState !== "playing") return;
+
+      frameCount++;
+
+      // If she's mid-death (the dramatic hit sequence), run that and skip
+      // the normal play logic until it finishes.
+      if (dying) {
+        updateDeath();
+        return;
+      }
+
+      // How long has she survived this run? When she reaches the level
+      // length, she wins and we show the completion screen.
+      elapsed = (performance.now() - runStart) / 1000;
+      if (elapsed >= LEVEL_SECONDS) {
+        elapsed = LEVEL_SECONDS;
+        completeLevel();
+        return;
+      }
+
+      // Scroll speed follows an ease-out curve: it climbs quickly at the
+      // start and more gently later, reaching MAX_SPEED at the end.
+      // (p goes 0 -> 1 over the level; 1-(1-p)^2 is steep early, flat late.)
+      const p = elapsed / LEVEL_SECONDS;
+      let spd = START_SPEED + (MAX_SPEED - START_SPEED) * (1 - (1 - p) * (1 - p));
+      // Ease the speed down over the final SLOWDOWN_SECONDS so the finish is
+      // calm — players won't be mid-frantic-jump when the win screen appears.
+      const remain = LEVEL_SECONDS - elapsed;
+      if (remain < SLOWDOWN_SECONDS) {
+        const k = Math.max(0, remain / SLOWDOWN_SECONDS); // 1 -> 0 as we reach the end
+        spd = 2.5 + (spd - 2.5) * k;
+      }
+      gameSpeed = spd;
+      worldX += gameSpeed; // scroll the terrain & parallax along with everything else
+
+      // Remember where her feet were before moving (used for landing on roofs/heads)
+      const prevBottom = daisy.y + daisy.height;
+
+      // Apply gravity to Daisy. We use a lighter pull on the way up and a
+      // heavier pull on the way down so the jump feels snappy, not floaty.
+      const gravity = daisy.velocityY < 0 ? RISE_GRAVITY : FALL_GRAVITY;
+      daisy.velocityY += gravity;
+      daisy.y += daisy.velocityY;
+
+      // She's airborne until something below catches her — the ground, or
+      // the roof of a carriage. Both are handled after the obstacles move.
+      daisy.onGround = false;
+
+      // Spawn obstacles on a random but bounded timer (in frames). The
+      // minimum gap stays well above the jump's air time, so there's always
+      // room to land and jump again — tune with SPAWN_MIN / SPAWN_MAX.
+      if (frameCount >= nextSpawn) {
+        spawnObstacle();
+        nextSpawn = frameCount + SPAWN_MIN +
+                    Math.floor(Math.random() * (SPAWN_MAX - SPAWN_MIN + 1));
+      }
+
+      // Occasionally float in an extra-life heart (offset so it doesn't
+      // always appear right on top of an obstacle)
+      if (frameCount % PICKUP_INTERVAL === 200) {
+        spawnPickup();
+      }
+
+      // Move obstacles with the world, then handle platforms & collisions.
+      const now = performance.now();
+      for (let i = 0; i < obstacles.length; i++) {
+        const o = obstacles[i];
+
+        // --- horizontal motion (varies by type) ---
+        if (o.type === "car" || o.type === "dogwalker") {
+          o.x -= gameSpeed * o.speedFactor; // steady leftward; some faster (runners)
+        } else if (o.type === "senior") {
+          o.x -= gameSpeed * (o.alive ? 0.85 : 1); // seniors shuffle slowly
+        } else {
+          o.x -= gameSpeed;
+        }
+        if (o.type === "tourists") updateTourist(o);
+        if (o.type === "dog") {
+          // Pace: walk a bit, then actually turn around and walk back
+          if (frameCount >= o.paceUntil) {
+            o.dir *= -1;
+            o.paceUntil = frameCount + 40 + Math.floor(Math.random() * 60);
+          }
+          o.x += o.dir * 0.8;
+        }
+
+        // --- vertical: sit on the rolling ground (a defeated enemy topples) ---
+        if ((o.type === "senior" || o.type === "dog") && !o.alive) {
+          o.deadTimer++;
+          o.y += 4;
+        } else {
+          o.y = groundY(o.x) - o.height;
+        }
+
+        const horiz = daisy.x + daisy.width > o.x && daisy.x < o.x + o.width;
+        const dropping = daisy.velocityY >= 0 && daisy.y + daisy.height >= o.y;
+
+        if (o.type === "tourists" || o.type === "dogwalker") {
+          continue; // fake — never collides
+        } else if (o.type === "carriage" || o.type === "car") {
+          // Stand on the roof when dropping onto it from above...
+          if (horiz && dropping && prevBottom <= o.y + 6) {
+            daisy.y = o.y - daisy.height;
+            daisy.velocityY = 0;
+            daisy.onGround = true;
+            daisy.jumpsLeft = 2;
+          } else if (now >= invulnUntil && isColliding(daisy, o)) {
+            startDeath(); break; // hit its side = dramatic death
+          }
+        } else if (o.type === "senior" || o.type === "dog") {
+          if (!o.alive) continue; // already defeated
+          // Stomp the head to defeat them (Daisy bounces off) and score points...
+          if (horiz && dropping && prevBottom <= o.y + 8) {
+            o.alive = false; o.deadTimer = 0;
+            daisy.velocityY = SENIOR_BOUNCE;
+            daisy.onGround = false;
+            const pts = (o.type === "senior") ? 15 : 10;
+            bonusPoints += pts;
+            spawnCoin(o.x + o.width / 2, o.y);
+          } else if (now >= invulnUntil && isColliding(daisy, o)) {
+            startDeath(); break; // ran into them = dramatic death
+          }
+        }
+      }
+
+      // The ground catches her too (unless she landed on a platform above it)
+      const gY = groundY(daisy.x);
+      if (daisy.y >= gY - daisy.height) {
+        daisy.y = gY - daisy.height;
+        daisy.velocityY = 0;
+        daisy.onGround = true;
+        daisy.jumpsLeft = 2;
+      }
+
+      // Birds: occasional seagulls, rarer crows
+      if (frameCount >= nextSeagull) {
+        spawnBird("seagull");
+        nextSeagull = frameCount + SEAGULL_INTERVAL + Math.floor(Math.random() * 220);
+      }
+      if (frameCount >= nextCrow) {
+        spawnBird("crow");
+        nextCrow = frameCount + CROW_INTERVAL + Math.floor(Math.random() * 700);
+      }
+      updateBirds();
+
+      // Remove obstacles that scrolled away, or enemies finished toppling
+      obstacles = obstacles.filter(function (o) {
+        if (o.x + o.width <= -10) return false;
+        if ((o.type === "senior" || o.type === "dog") && !o.alive && o.deadTimer > 45) return false;
+        return true;
+      });
+
+      // Pop the reward coins up in a little arc, then let them fade
+      for (let i = 0; i < coins.length; i++) {
+        coins[i].x -= gameSpeed;   // drift with the world
+        coins[i].vy += 0.28;       // gravity
+        coins[i].y += coins[i].vy;
+        coins[i].life--;
+      }
+      coins = coins.filter(function (c) { return c.life > 0; });
+
+      // Move and collect extra-life hearts (collecting adds a life, up to MAX_LIVES)
+      for (let i = 0; i < pickups.length; i++) {
+        pickups[i].x -= gameSpeed;
+        if (isColliding(daisy, pickups[i])) {
+          pickups[i].collected = true;
+          if (lives < MAX_LIVES) lives++;
+        }
+      }
+      pickups = pickups.filter(function (pk) {
+        return !pk.collected && pk.x + pk.width > 0;
+      });
+
+      // (The score is computed from survival time at the end of the run —
+      // see computeScore. The scroll speed is set from elapsed time near
+      // the top of update, so there's nothing to add each frame here.)
+    }
+
+    // Final score = seconds survived, reduced by 10% for each life lost
+    // this run, never below 0. With 1 starting life, livesLost stays 0
+    // (any hit ends the run), so a clean finish keeps the full time; the
+    // penalty starts to matter once we add extra-life pickups.
+    function computeScore() {
+      const raw = elapsed * SCORE_MULTIPLIER * (1 - LIFE_PENALTY * livesLost);
+      return Math.max(0, Math.round(raw)) + bonusPoints;
+    }
+
+    // A gold coin that pops up when you stomp an enemy (visual reward).
+    function spawnCoin(x, y) {
+      coins.push({ x: x, y: y, vy: -4.5, life: 45 });
+    }
+
+    function drawCoin(cx, cy) {
+      const sw = Math.abs(Math.cos(uiTick * 0.2)) * 7 + 2; // width oscillates → spinning
+      ctx.fillStyle = "#b6891f";
+      ctx.beginPath(); ctx.ellipse(cx, cy, sw + 1.6, 9.5, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#ffd84d";
+      ctx.beginPath(); ctx.ellipse(cx, cy, sw, 8, 0, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#fff2b0";
+      ctx.fillRect(cx - 1.5, cy - 5, 3, 10);
+    }
+
+    function saveIfBest() {
+      if (score > highScore) {
+        highScore = score;
+        localStorage.setItem("daisyBestScore", highScore);
+      }
+    }
+
+    // ---- Collision -> dramatic death sequence ----
+    // On a hit: a brief pause, then Daisy tumbles dramatically off the
+    // screen. If she has a spare life, she drops back in from the sky and
+    // play continues seamlessly; if not, it's game over. livesLost only
+    // counts hits she survives (that's what drives the score penalty).
+    function startDeath() {
+      dying = true;
+      deathPhase = "freeze";
+      deathTimer = 0;
+      deathSpin = 0;
+      lives--;
+      deathFatal = lives <= 0;
+      if (!deathFatal) livesLost++;
+      daisy.velocityY = -15; // a dramatic pop upward (applied once the freeze ends)
+      playSfx("death");
+    }
+
+    function updateDeath() {
+      // Brief pause on impact
+      if (deathPhase === "freeze") {
+        deathTimer++;
+        if (deathTimer >= DEATH_FREEZE) deathPhase = "fall";
+        return;
+      }
+      // Dramatic tumble: pop up, spin, and fall off the bottom of the screen
+      if (deathPhase === "fall") {
+        daisy.velocityY += FALL_GRAVITY;
+        daisy.y += daisy.velocityY;
+        deathSpin += 0.3;
+        if (daisy.y > canvas.height + 80) {
+          if (deathFatal) {
+            endGame(); // out of lives
+          } else {
+            deathPhase = "respawn"; // drop back in from above
+            daisy.y = -60;
+            daisy.velocityY = 0;
+          }
+        }
+        return;
+      }
+      // Fall back in from the top, land, and resume play
+      if (deathPhase === "respawn") {
+        daisy.velocityY += FALL_GRAVITY;
+        daisy.y += daisy.velocityY;
+        const landing = groundY(daisy.x) - daisy.height;
+        if (daisy.y >= landing) {
+          daisy.y = landing;
+          daisy.velocityY = 0;
+          daisy.onGround = true;
+          daisy.jumpsLeft = 2;
+          dying = false;
+          invulnUntil = performance.now() + 1200; // grace so she isn't hit again instantly
+          // Keep the level timer seamless: don't count the death pause.
+          runStart = performance.now() - elapsed * 1000;
+        }
+        return;
+      }
+    }
+
+    function endGame() {
+      gameState = "gameover";
+      score = computeScore();
+      saveIfBest();
+    }
+
+    function completeLevel() {
+      gameState = "complete";
+      completeAt = performance.now(); // brief input lock so it isn't skipped by accident
+      score = computeScore();
+      saveIfBest();
+    }
+
+    // ---- Drawing the corgi ----
+    // Daisy is built from several rectangles so she looks like a corgi:
+    // long low body, short legs, big pointy ears, and a little tail.
+    // She faces RIGHT (the direction she runs).
+    // animFrame controls the leg/tail animation (defaults to the game's
+    // frameCount). airborne = true tucks her legs (defaults to "is she
+    // jumping in the actual game?"). The cutscene passes its own values.
+    function drawCorgi(x, y, animFrame, airborne) {
+      if (animFrame === undefined) animFrame = frameCount;
+      if (airborne === undefined) airborne = !daisy.onGround;
+
+      const TAN = "#E8923A";    // main fur
+      const WHITE = "#FBEFD8";  // chest/legs markings
+      const DARK = "#333";      // nose & eye
+
+      // Tail (back-left), wags slightly
+      const tailWag = Math.sin(animFrame / 5) * 3;
+      ctx.fillStyle = TAN;
+      ctx.fillRect(x - 6, y + 6 + tailWag, 8, 10);
+
+      // Body (the long part)
+      ctx.fillStyle = TAN;
+      ctx.fillRect(x, y + 10, 44, 22);
+
+      // White chest patch at the front
+      ctx.fillStyle = WHITE;
+      ctx.fillRect(x + 34, y + 14, 12, 18);
+
+      // Head (front-right, sits a bit higher than the body)
+      ctx.fillStyle = TAN;
+      ctx.fillRect(x + 34, y, 22, 18);
+
+      // Ears (two pointy triangles on top of the head)
+      ctx.fillStyle = TAN;
+      ctx.beginPath();
+      ctx.moveTo(x + 36, y);
+      ctx.lineTo(x + 40, y - 10);
+      ctx.lineTo(x + 44, y);
+      ctx.closePath();
+      ctx.fill();
+      ctx.beginPath();
+      ctx.moveTo(x + 47, y);
+      ctx.lineTo(x + 51, y - 10);
+      ctx.lineTo(x + 55, y);
+      ctx.closePath();
+      ctx.fill();
+
+      // Eye
+      ctx.fillStyle = DARK;
+      ctx.fillRect(x + 48, y + 5, 3, 3);
+
+      // Nose (front of the face)
+      ctx.fillStyle = DARK;
+      ctx.fillRect(x + 54, y + 9, 4, 4);
+
+      // Legs — short and stubby. They "run" by swapping positions
+      // based on the frame count, which makes them look animated.
+      ctx.fillStyle = WHITE;
+      const legSwing = Math.floor(animFrame / 6) % 2 === 0;
+      if (!airborne) {
+        if (legSwing) {
+          ctx.fillRect(x + 4, y + 32, 7, 8);   // front pair forward
+          ctx.fillRect(x + 30, y + 32, 7, 8);
+        } else {
+          ctx.fillRect(x + 12, y + 32, 7, 8);  // back pair forward
+          ctx.fillRect(x + 38, y + 32, 7, 8);
+        }
+      } else {
+        // In the air: tuck both legs together
+        ctx.fillRect(x + 8, y + 32, 7, 8);
+        ctx.fillRect(x + 34, y + 32, 7, 8);
+      }
+    }
+
+    // ---- Drawing the BC Parliament Buildings (pixel-style splash) ----
+    // Drawn from blocky rectangles to look pixel-y: grey stone walls,
+    // a green copper dome in the middle, smaller domes on the sides,
+    // and a little gold statue on top.
+    function drawLegislature(cx, baseY, s) {
+      s = s || 1; // s = scale. 1 = original size, bigger = larger building.
+
+      const STONE = "#9aa0a6";
+      const STONE_DARK = "#7d828a";
+      const DOME = "#4a8c7a";      // copper-green
+      const DOME_DARK = "#3a7060";
+      const GOLD = "#e8c14a";
+      const WINDOW = "#3b5566";
+
+      // Little helper: draws a rectangle positioned relative to the
+      // building's center (cx) and base (baseY), scaled by s. This lets
+      // us resize the whole building just by changing s.
+      function r(rx, ry, rw, rh) {
+        ctx.fillRect(cx + rx * s, baseY + ry * s, rw * s, rh * s);
+      }
+
+      // Main building body (wide base)
+      ctx.fillStyle = STONE;
+      r(-150, -70, 300, 70);
+
+      // Side wings (a bit shorter)
+      ctx.fillStyle = STONE_DARK;
+      r(-150, -55, 50, 55);
+      r(100, -55, 50, 55);
+
+      // Rows of windows along the front (little dark squares)
+      ctx.fillStyle = WINDOW;
+      for (let row = 0; row < 2; row++) {
+        for (let i = -6; i <= 6; i++) {
+          r(i * 20 - 4, -55 + row * 24, 8, 12);
+        }
+      }
+
+      // Central tower base (rises above the main body)
+      ctx.fillStyle = STONE;
+      r(-35, -110, 70, 45);
+
+      // The big central dome (drawn as stacked rectangles = pixel arch)
+      ctx.fillStyle = DOME;
+      r(-30, -130, 60, 22);
+      r(-24, -145, 48, 18);
+      ctx.fillStyle = DOME_DARK;
+      r(-16, -156, 32, 14);
+      ctx.fillStyle = DOME;
+      r(-9, -164, 18, 10);
+
+      // Gold statue on the very top
+      ctx.fillStyle = GOLD;
+      r(-3, -178, 6, 14);
+      r(-6, -172, 12, 4); // arms
+
+      // Two smaller side domes
+      ctx.fillStyle = DOME;
+      r(-120, -78, 24, 12);
+      r(-114, -86, 12, 10);
+      r(96, -78, 24, 12);
+      r(102, -86, 12, 10);
+
+      // Front steps
+      ctx.fillStyle = STONE_DARK;
+      r(-40, -8, 80, 8);
+    }
+
+    // ---- The Empress Hotel (title landmark) ----
+    // A grand ivy-stone hotel: wide body, central tower, green copper roofs.
+    function drawEmpress(cx, baseY, s, label) {
+      s = s || 1;
+      function r(rx, ry, rw, rh) { ctx.fillRect(cx + rx * s, baseY + ry * s, rw * s, rh * s); }
+      const STONE = "#8f9a86", STONE_D = "#76826e", ROOF = "#3f7a64", WIN = "#3b5566";
+      // main body + base trim
+      ctx.fillStyle = STONE; r(-75, -66, 150, 66);
+      ctx.fillStyle = STONE_D; r(-75, -10, 150, 10);
+      // central tower
+      ctx.fillStyle = STONE; r(-22, -100, 44, 40);
+      // green copper roofs
+      ctx.fillStyle = ROOF;
+      r(-77, -76, 154, 12);     // main roof band
+      r(-26, -114, 52, 16);     // tower roof
+      r(-12, -128, 24, 16);     // spire
+      r(-3, -138, 6, 12);       // finial
+      r(-75, -86, 22, 12);      // left turret roof
+      r(53, -86, 22, 12);       // right turret roof
+      // rows of windows
+      ctx.fillStyle = WIN;
+      for (let row = 0; row < 2; row++) {
+        for (let i = -3; i <= 3; i++) r(i * 18 - 3, -54 + row * 22, 7, 12);
+      }
+      // "EMPRESS" signage across the front, like the real hotel
+      if (label) {
+        ctx.fillStyle = "#f3ead2";
+        r(-44, -40, 88, 15);
+        ctx.fillStyle = "#3a2f24";
+        ctx.font = "bold " + Math.round(12 * s) + "px Georgia, serif";
+        ctx.textAlign = "center";
+        ctx.fillText("EMPRESS", cx, baseY - 29 * s);
+        ctx.textAlign = "left";
+      }
+    }
+
+    // ---- The Johnson Street Bridge (title landmark) ----
+    // The blue bascule bridge, with its signature big circular counterweight.
+    function drawJohnsonBridge(cx, baseY, s) {
+      s = s || 1;
+      function r(rx, ry, rw, rh) { ctx.fillRect(cx + rx * s, baseY + ry * s, rw * s, rh * s); }
+      const BLUE = "#2f7fb5", BLUE_D = "#225f8a", DECK = "#3a6e96";
+      // deck + piers
+      ctx.fillStyle = DECK; r(-60, -22, 120, 10);
+      ctx.fillStyle = BLUE_D; r(-60, -12, 10, 12); r(50, -12, 10, 12);
+      ctx.fillStyle = BLUE; r(-30, -12, 5, 12); r(0, -12, 5, 12);
+      // tower that holds the ring
+      ctx.fillStyle = BLUE_D; r(36, -64, 8, 52);
+      // the big blue counterweight ring (the landmark's signature)
+      ctx.strokeStyle = BLUE; ctx.lineWidth = 6 * s;
+      ctx.beginPath(); ctx.arc(cx + 40 * s, baseY - 42 * s, 26 * s, 0, Math.PI * 2); ctx.stroke();
+      ctx.lineWidth = 3 * s;
+      ctx.beginPath(); ctx.moveTo(cx + 40 * s, baseY - 68 * s); ctx.lineTo(cx + 40 * s, baseY - 16 * s); ctx.stroke();
+      ctx.beginPath(); ctx.moveTo(cx + 14 * s, baseY - 42 * s); ctx.lineTo(cx + 66 * s, baseY - 42 * s); ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // ---- Drawing a simple pixel tree ----
+    // A brown trunk with chunky green leaf blocks on top.
+    function drawTree(x, baseY, s) {
+      s = s || 1;
+      // Trunk
+      ctx.fillStyle = "#6b4a2b";
+      ctx.fillRect(x - 5 * s, baseY - 30 * s, 10 * s, 30 * s);
+      // Leaves (two stacked blocks of different greens)
+      ctx.fillStyle = "#3e7d3a";
+      ctx.fillRect(x - 22 * s, baseY - 55 * s, 44 * s, 28 * s);
+      ctx.fillStyle = "#4f9c49";
+      ctx.fillRect(x - 16 * s, baseY - 72 * s, 32 * s, 22 * s);
+    }
+
+    // ---- Cutscene helpers ----
+
+    // Smoothly blend from a to b. p goes 0 -> 1. (Used to slide things
+    // across the screen during the cutscene.)
+    function lerp(a, b, p) {
+      if (p < 0) p = 0;
+      if (p > 1) p = 1;
+      return a + (b - a) * p;
+    }
+
+    // A simple pixel person (Daisy's owner), feet at baseY, facing right.
+    function drawPerson(x, baseY) {
+      const SKIN = "#e8b48a";
+      // Legs
+      ctx.fillStyle = "#34506b"; // jeans
+      ctx.fillRect(x - 8, baseY - 24, 6, 24);
+      ctx.fillRect(x + 2, baseY - 24, 6, 24);
+      // Body / shirt
+      ctx.fillStyle = "#c0533f";
+      ctx.fillRect(x - 10, baseY - 48, 20, 26);
+      // Arm reaching out to the right (holding the leash)
+      ctx.fillRect(x + 8, baseY - 44, 16, 5);
+      // Hand
+      ctx.fillStyle = SKIN;
+      ctx.fillRect(x + 22, baseY - 45, 5, 7);
+      // Head
+      ctx.fillRect(x - 7, baseY - 62, 14, 15);
+      // Hair
+      ctx.fillStyle = "#3a2a1a";
+      ctx.fillRect(x - 7, baseY - 62, 14, 5);
+    }
+
+    // A simple pixel bicycle with a rider, facing and moving RIGHT.
+    // Back wheel at x, front wheel (with the handlebars) at x + 34.
+    function drawBike(x, baseY) {
+      const wy = baseY - 12; // wheel center height
+      // Wheels
+      ctx.strokeStyle = "#222";
+      ctx.lineWidth = 3;
+      ctx.beginPath(); ctx.arc(x, wy, 12, 0, Math.PI * 2); ctx.stroke();
+      ctx.beginPath(); ctx.arc(x + 34, wy, 12, 0, Math.PI * 2); ctx.stroke();
+      // Frame (diamond shape; the front/handlebars are on the right)
+      ctx.strokeStyle = "#1e88a8";
+      ctx.beginPath();
+      ctx.moveTo(x + 17, wy);       // pedals (bottom middle)
+      ctx.lineTo(x + 6, wy - 22);   // up the seat tube
+      ctx.lineTo(x + 30, wy - 22);  // top tube toward the front
+      ctx.lineTo(x + 34, wy);       // head tube down to the front wheel
+      ctx.moveTo(x + 6, wy - 22); ctx.lineTo(x, wy);   // seat stay to back wheel
+      ctx.moveTo(x, wy); ctx.lineTo(x + 17, wy);       // chain stay
+      ctx.moveTo(x + 17, wy); ctx.lineTo(x + 34, wy);  // down to front hub
+      ctx.stroke();
+      // Handlebar (front/right)
+      ctx.beginPath();
+      ctx.moveTo(x + 30, wy - 22); ctx.lineTo(x + 34, wy - 28);
+      ctx.stroke();
+      // Seat (back/left)
+      ctx.fillStyle = "#222";
+      ctx.fillRect(x + 1, wy - 25, 10, 3);
+      // Rider, leaning forward toward the handlebars
+      ctx.fillStyle = "#444";
+      ctx.fillRect(x + 12, wy - 42, 10, 18); // torso
+      ctx.fillStyle = "#e8b48a";
+      ctx.fillRect(x + 16, wy - 52, 9, 9);   // head (toward the front)
+      // Arm reaching forward to the handlebar
+      ctx.strokeStyle = "#444";
+      ctx.beginPath(); ctx.moveTo(x + 20, wy - 36); ctx.lineTo(x + 32, wy - 26); ctx.stroke();
+      ctx.lineWidth = 1; // reset
+    }
+
+    // A white speech bubble with a downward tail and text inside.
+    function drawSpeechBubble(x, y, text) {
+      ctx.font = "bold 15px Arial";
+      const pad = 12;
+      const w = ctx.measureText(text).width + pad * 2;
+      const h = 30;
+      ctx.fillStyle = "#ffffff";
+      ctx.strokeStyle = "#333";
+      ctx.lineWidth = 2;
+      ctx.fillRect(x, y, w, h);
+      ctx.strokeRect(x, y, w, h);
+      // Little tail pointing down toward the speaker
+      ctx.beginPath();
+      ctx.moveTo(x + 12, y + h - 1);
+      ctx.lineTo(x + 6, y + h + 12);
+      ctx.lineTo(x + 26, y + h - 1);
+      ctx.closePath();
+      ctx.fillStyle = "#ffffff";
+      ctx.fill();
+      // Text
+      ctx.fillStyle = "#333";
+      ctx.textAlign = "left";
+      ctx.fillText(text, x + pad, y + 20);
+      ctx.lineWidth = 1; // reset
+    }
+
+    // ---- The intro cutscene ---- (snappy: ~2.5s total)
+    // Timeline (in frames, ~60 per second):
+    //   0-8     Daisy on the leash next to her owner
+    //   8-60    a bike zips past and off the right side
+    //   58      the leash SNAPS; the owner shouts
+    //   70-150  the "camera" follows Daisy as she bolts to her start spot
+    function drawIntro() {
+      const t = introTimer;
+      const baseY = GROUND_Y;
+      const SNAP = 58;      // frame the leash breaks
+      const D_START = 70;   // frame the camera starts following Daisy
+      const D_END = 150;
+
+      // During the final phase, everything "left behind" slides left
+      // and right off the screen, which makes it look like Daisy is
+      // running away to the right while the camera follows her.
+      const shift = t >= D_START ? lerp(0, 720, (t - D_START) / (D_END - D_START)) : 0;
+
+      const personX = 45 - shift;
+      const daisyX = t >= D_START ? lerp(140, 80, (t - D_START) / (D_END - D_START)) : 140;
+      const daisyY = baseY - 40;
+
+      // Background trees (also slide left during the follow phase)
+      drawTree(300 - shift, baseY, 0.9);
+      drawTree(560 - shift, baseY, 1.0);
+
+      // The owner (outlined, so the cutscene matches the gameplay look)
+      setOutline(true);
+      drawPerson(personX, baseY);
+      setOutline(false);
+
+      // The leash: a taut line until it snaps, then two dangling bits
+      ctx.strokeStyle = "#7a4a2b";
+      ctx.lineWidth = 2;
+      if (t < SNAP) {
+        ctx.beginPath();
+        ctx.moveTo(personX + 24, baseY - 41);
+        ctx.lineTo(daisyX + 6, daisyY + 16);
+        ctx.stroke();
+      } else {
+        // Only a short piece dangles from the owner's hand now —
+        // Daisy's end has no leash left.
+        ctx.beginPath();
+        ctx.moveTo(personX + 24, baseY - 41);
+        ctx.lineTo(personX + 30, baseY - 22);
+        ctx.stroke();
+      }
+      ctx.lineWidth = 1;
+
+      // Daisy. Her legs only start "running" once she bolts (t >= SNAP).
+      const running = t >= SNAP;
+      setOutline(true);
+      drawCorgi(daisyX, daisyY, running ? t : 0, false);
+      setOutline(false);
+
+      // The bike zips past quickly near the start of the cutscene
+      if (t >= 8 && t < 80) {
+        setOutline(true);
+        drawBike(-60 + (t - 8) * 22, baseY);
+        setOutline(false);
+      }
+
+      // The owner's shout, once the leash snaps
+      if (t >= SNAP) {
+        drawSpeechBubble(personX + 20, GROUND_Y - 120, "Daisy, come back!");
+      }
+
+      // Skip hint in the corner
+      ctx.fillStyle = "rgba(0,0,0,0.5)";
+      ctx.font = "13px Arial";
+      ctx.textAlign = "right";
+      ctx.fillText("(press SPACE to skip)", canvas.width - 14, 22);
+      ctx.textAlign = "left";
+    }
+
+    // Plain sky + flat ground (used by the cutscene). Self-contained, so it
+    // doesn't depend on the page's background colour showing behind the canvas.
+    function plainScene() {
+      ctx.fillStyle = "#87CEEB"; // sky
+      ctx.fillRect(0, 0, canvas.width, GROUND_Y);
+      ctx.fillStyle = "#5C8A3A"; // ground
+      ctx.fillRect(0, GROUND_Y, canvas.width, canvas.height - GROUND_Y);
+    }
+
+    // Turn a dark outline on/off around whatever we draw next. Implemented
+    // with a tight canvas shadow, so it haloes the whole sprite silhouette
+    // and makes foreground objects pop (the trick we liked on the dogs).
+    function setOutline(on) {
+      if (on) {
+        ctx.shadowColor = "rgba(20,20,28,0.5)"; // softer than before
+        ctx.shadowBlur = 3;
+      } else {
+        ctx.shadowColor = "rgba(0,0,0,0)";
+        ctx.shadowBlur = 0;
+      }
+    }
+
+    // Trace a rounded-rectangle path (for the elegant progress bar).
+    function roundRectPath(x, y, w, h, r) {
+      r = Math.min(r, w / 2, h / 2);
+      ctx.beginPath();
+      ctx.moveTo(x + r, y);
+      ctx.arcTo(x + w, y, x + w, y + h, r);
+      ctx.arcTo(x + w, y + h, x, y + h, r);
+      ctx.arcTo(x, y + h, x, y, r);
+      ctx.arcTo(x, y, x + w, y, r);
+      ctx.closePath();
+    }
+
+    // ---- Parallax background: sky, cherry blossoms, houses, distant road ----
+    function drawBackground() {
+      // Fill a little BELOW the ground line so terrain dips never reveal the
+      // bare canvas (which looked like a stray blue strip).
+      const skyBottom = GROUND_Y + GROUND_AMP + 10;
+
+      // Plain sky base (matches the cutscene) — always fully opaque
+      ctx.fillStyle = "#87CEEB";
+      ctx.fillRect(0, 0, canvas.width, skyBottom);
+
+      // The James Bay scenery fades in gradually over the first few seconds
+      const fade = Math.max(0, Math.min(1, elapsed / THEME_FADE_SECONDS));
+      if (fade <= 0) return;
+
+      ctx.save();
+      ctx.globalAlpha = fade;
+
+      // Cherry-blossom sky gradient
+      const sky = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+      sky.addColorStop(0, "#9fd0ee");
+      sky.addColorStop(1, "#fbe2ec");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, canvas.width, skyBottom);
+
+      const horizon = GROUND_Y - 36; // higher, so distant stuff sits above the play band
+
+      // Far layer: a calm, varied skyline — houses, cherry trees, and the
+      // occasional taller apartment block. Kept sparse + hazed so it sets
+      // the scene without competing with the foreground obstacles.
+      const farOff = worldX * BG_FAR;
+      const farGap = 120; // a little denser — it's a leafy neighbourhood
+      const farStart = Math.floor(farOff / farGap);
+      for (let i = -1; i <= canvas.width / farGap + 1; i++) {
+        const bx = i * farGap - (farOff % farGap);
+        const n = (((i + farStart) % 1000) + 1000) % 1000; // stable per-slot seed
+        const kind = n % 9;
+        if (kind === 4) drawApartment(bx, horizon, n);             // rare tall building
+        else if (kind === 0 || kind === 5) drawHouse(bx, horizon, n);
+        else if (kind === 7) drawCherryTree(bx + 18, horizon, n);  // occasional pink blossom
+        else drawTree(bx + 18, horizon, 0.7 + (n % 3) * 0.12);     // mostly green trees
+      }
+
+      // Distant narrow road
+      ctx.fillStyle = "#9a9aa2";
+      ctx.fillRect(0, horizon, canvas.width, 14);
+      ctx.fillStyle = "#e8e8ee"; // centre dashes
+      const midOff = worldX * BG_MID;
+      const dashGap = 46;
+      for (let i = -1; i <= canvas.width / dashGap + 1; i++) {
+        ctx.fillRect(i * dashGap - (midOff % dashGap), horizon + 6, 22, 3);
+      }
+      // Occasional distant cars on the road
+      const span = 520;
+      const carStart = Math.floor(midOff / span);
+      for (let i = -1; i <= canvas.width / span + 1; i++) {
+        const cx = i * span - (midOff % span);
+        drawDistantCar(cx, horizon - 11, CAR_COLORS[(((i + carStart) % CAR_COLORS.length) + CAR_COLORS.length) % CAR_COLORS.length]);
+      }
+
+      // Atmospheric haze: a pale wash that pushes the whole background back,
+      // so foreground obstacles (especially the dogs) clearly stand out.
+      ctx.fillStyle = "rgba(243,247,251,0.45)";
+      ctx.fillRect(0, 0, canvas.width, skyBottom);
+
+      ctx.restore();
+    }
+
+    function drawCherryTree(x, baseY, seed) {
+      seed = seed || 0;
+      const sc = 0.85 + (seed % 3) * 0.12; // slight size variation
+      const tw = 6 * sc, th = 26 * sc;
+      ctx.fillStyle = "#6b4a2b";
+      ctx.fillRect(x - tw / 2, baseY - th, tw, th);
+      ctx.fillStyle = "#f7b8d0";
+      ctx.fillRect(x - 18 * sc, baseY - th - 20 * sc, 36 * sc, 22 * sc);
+      ctx.fillRect(x - 12 * sc, baseY - th - 28 * sc, 24 * sc, 14 * sc);
+      ctx.fillStyle = "#ffd2e2";
+      ctx.fillRect(x - 8 * sc, baseY - th - 24 * sc, 11 * sc, 9 * sc);
+    }
+
+    function drawHouse(x, baseY, seed) {
+      seed = seed || 0;
+      const walls = ["#d9cbb2", "#cdb79a", "#e0c9b0", "#c9d2c0"];
+      const roofs = ["#7a4a3a", "#8a5a44", "#6a4636"];
+      const wall = walls[seed % walls.length];
+      const roof = roofs[seed % roofs.length];
+      const h = 30 + (seed % 3) * 6, w = 44; // slight height variation
+      ctx.fillStyle = wall;
+      ctx.fillRect(x, baseY - h, w, h);
+      ctx.fillStyle = roof;
+      ctx.fillRect(x - 4, baseY - h - 10, w + 8, 12);
+      ctx.fillStyle = "#9fd0ee";
+      ctx.fillRect(x + 8, baseY - h + 8, 9, 9);
+      ctx.fillRect(x + 27, baseY - h + 8, 9, 9);
+    }
+
+    // An occasional taller apartment block, with a grid of windows.
+    function drawApartment(x, baseY, seed) {
+      seed = seed || 0;
+      const bodies = ["#b9b0c0", "#a9b3bd", "#c2b6a6"];
+      const body = bodies[seed % bodies.length];
+      const w = 40, h = 92 + (seed % 3) * 10;
+      ctx.fillStyle = body;
+      ctx.fillRect(x, baseY - h, w, h);
+      ctx.fillStyle = "#7d7a86"; // roof cap
+      ctx.fillRect(x - 2, baseY - h - 4, w + 4, 5);
+      ctx.fillStyle = "#cfe6f2"; // window grid
+      const rows = Math.floor(h / 16);
+      for (let r = 0; r < rows; r++) {
+        for (let c = 0; c < 3; c++) {
+          ctx.fillRect(x + 5 + c * 12, baseY - h + 8 + r * 16, 7, 9);
+        }
+      }
+    }
+
+    function drawDistantCar(x, y, color) {
+      ctx.fillStyle = color;
+      ctx.fillRect(x, y, 34, 11);
+      ctx.fillRect(x + 7, y - 7, 20, 8);
+      ctx.fillStyle = "#222";
+      ctx.beginPath(); ctx.arc(x + 8, y + 11, 4, 0, 6.28); ctx.fill();
+      ctx.beginPath(); ctx.arc(x + 26, y + 11, 4, 0, 6.28); ctx.fill();
+    }
+
+    // ---- The rolling grassy ground (uses the groundY terrain) ----
+    function drawGround() {
+      ctx.fillStyle = "#5C8A3A";
+      ctx.beginPath();
+      ctx.moveTo(0, canvas.height);
+      for (let x = 0; x <= canvas.width; x += 8) ctx.lineTo(x, groundY(x));
+      ctx.lineTo(canvas.width, canvas.height);
+      ctx.closePath();
+      ctx.fill();
+      // a darker grassy crest line
+      ctx.strokeStyle = "#487030";
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      for (let x = 0; x <= canvas.width; x += 8) {
+        if (x === 0) ctx.moveTo(x, groundY(x)); else ctx.lineTo(x, groundY(x));
+      }
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // A soft ground shadow — a strong depth cue that anchors foreground
+    // things (Daisy, obstacles) to the play surface, separate from the background.
+    function drawShadow(cx, gy, w) {
+      ctx.fillStyle = "rgba(0,0,0,0.16)";
+      ctx.beginPath();
+      ctx.ellipse(cx, gy - 2, Math.max(8, w / 2), 5, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    // ---- Progress toward the 2-minute finish: a sleek rounded bar ----
+    // Progress colour: green -> yellow -> red, shifting early so the change
+    // is visible well before the finish (yellow by ~35%, red by ~75%).
+    function progressColor(p) {
+      p = Math.max(0, Math.min(1, p));
+      let r, g, b;
+      if (p < 0.35) {                 // green -> yellow
+        const t = p / 0.35;
+        r = Math.round(95 + (242 - 95) * t);
+        g = Math.round(184 + (200 - 184) * t);
+        b = Math.round(106 + (74 - 106) * t);
+      } else if (p < 0.75) {          // yellow -> red
+        const t = (p - 0.35) / 0.40;
+        r = Math.round(242 + (214 - 242) * t);
+        g = Math.round(200 + (60 - 200) * t);
+        b = Math.round(74 + (52 - 74) * t);
+      } else {
+        r = 214; g = 60; b = 52;      // red
+      }
+      return "rgb(" + r + "," + g + "," + b + ")";
+    }
+
+    function drawProgressBar() {
+      const w = 300, h = 12;
+      const x = (canvas.width - w) / 2, y = 18;
+      const prog = Math.max(0, Math.min(1, elapsed / LEVEL_SECONDS));
+
+      // soft rounded container
+      roundRectPath(x - 4, y - 4, w + 8, h + 8, 9);
+      ctx.fillStyle = "rgba(25,35,45,0.5)";
+      ctx.fill();
+
+      // empty track
+      roundRectPath(x, y, w, h, h / 2);
+      ctx.fillStyle = "rgba(255,255,255,0.18)";
+      ctx.fill();
+
+      // filled portion: gradient from green up to the current progress colour
+      const fw = Math.max(prog > 0 ? h : 0, w * prog);
+      if (fw > 0) {
+        ctx.save();
+        roundRectPath(x, y, fw, h, h / 2);
+        ctx.clip();
+        const grad = ctx.createLinearGradient(x, 0, x + fw, 0);
+        grad.addColorStop(0, "#5fb86a");
+        grad.addColorStop(1, progressColor(prog));
+        ctx.fillStyle = grad;
+        ctx.fillRect(x, y, fw, h);
+        ctx.restore();
+      }
+
+      // little marker at the leading edge
+      const hx = x + Math.min(w, Math.max(h / 2, w * prog));
+      ctx.fillStyle = "#ffffff";
+      ctx.beginPath(); ctx.arc(hx, y + h / 2, 4.5, 0, 6.28); ctx.fill();
+
+      // checkered finish flag just past the end
+      const fx = x + w + 9, fy = y - 6;
+      ctx.fillStyle = "#ffffff"; ctx.fillRect(fx, fy, 2, h + 10); // pole
+      ctx.fillStyle = "#2b2b2b"; ctx.fillRect(fx + 2, fy, 12, 8);
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(fx + 2, fy, 4, 4);
+      ctx.fillRect(fx + 10, fy, 4, 4);
+      ctx.fillRect(fx + 6, fy + 4, 4, 4);
+    }
+
+    // ---- Birds (seagulls / crows) ----
+    function drawBirds() {
+      for (let i = 0; i < birds.length; i++) drawBird(birds[i]);
+    }
+
+    function drawBird(b) {
+      const wing = Math.sin((frameCount + b.bob * 10) * 0.3) * 4;
+      ctx.strokeStyle = b.kind === "crow" ? "#222222" : "#f5f5f5";
+      ctx.lineWidth = b.kind === "crow" ? 3 : 2;
+      ctx.beginPath();
+      ctx.moveTo(b.x - 8, b.y + wing);
+      ctx.lineTo(b.x, b.y - 2);
+      ctx.lineTo(b.x + 8, b.y + wing);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // ---- Drawing the whole scene ----
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      if (gameState === "start") {
+        drawStartScreen();
+        return;
+      }
+
+      if (gameState === "map") {
+        drawMapScreen();
+        return;
+      }
+
+      if (gameState === "intro") {
+        plainScene();
+        drawIntro();
+        return;
+      }
+
+      if (gameState === "complete") {
+        drawComplete();
+        return;
+      }
+
+      // --- Playing / Game Over: the full James Bay scene ---
+      drawBackground(); // sky gradient + cherry blossoms, houses, distant road & cars
+      drawGround();     // the rolling grassy ground
+      drawBirds();      // seagulls and crows in the sky
+
+      // Daisy — tumbling dramatically during the death "fall", else upright
+      setOutline(true);
+      if (dying && deathPhase === "fall") {
+        ctx.save();
+        ctx.translate(daisy.x + daisy.width / 2, daisy.y + daisy.height / 2);
+        ctx.rotate(deathSpin);
+        drawCorgi(-daisy.width / 2, -daisy.height / 2, frameCount, true);
+        ctx.restore();
+      } else {
+        drawCorgi(daisy.x, daisy.y);
+      }
+      setOutline(false);
+
+      // A comedic impact burst during the brief freeze on a hit
+      if (dying && deathPhase === "freeze") {
+        drawImpact(daisy.x + daisy.width / 2, daisy.y + daisy.height / 2);
+      }
+
+      // Obstacles (themed) with a ground shadow + dark outline on each
+      for (let i = 0; i < obstacles.length; i++) {
+        const o = obstacles[i];
+        if (!((o.type === "senior" || o.type === "dog") && !o.alive)) {
+          const sc = o.x + o.width / 2;
+          drawShadow(sc, groundY(sc), o.width * 0.6);
+        }
+        setOutline(true);
+        drawObstacle(o);
+        setOutline(false);
+      }
+
+      // Reward coins that pop up from stomps
+      for (let i = 0; i < coins.length; i++) {
+        const c = coins[i];
+        ctx.globalAlpha = Math.max(0, Math.min(1, c.life / 18));
+        drawCoin(c.x, c.y);
+      }
+      ctx.globalAlpha = 1;
+
+      // Extra-life hearts to collect (with a gentle bob)
+      setOutline(true);
+      for (let i = 0; i < pickups.length; i++) {
+        const pk = pickups[i];
+        const bob = Math.sin((frameCount + pk.x) / 10) * 3;
+        drawHeart(pk.x, pk.y + bob, 22, "#e23636");
+      }
+      setOutline(false);
+
+      // Current lives, shown as little hearts top-left (the score stays hidden)
+      for (let i = 0; i < lives; i++) {
+        drawHeart(16 + i * 22, 16, 16, "#e23636");
+      }
+
+      // Progress toward the 2-minute finish (sleek bar, top centre)
+      if (gameState === "playing") drawProgressBar();
+
+      // Small music hint / state in the corner
+      ctx.fillStyle = "rgba(0,0,0,0.45)";
+      ctx.font = "12px Arial";
+      ctx.textAlign = "right";
+      ctx.fillText(musicOn ? "♪ music — M to mute" : "♪ muted — M", canvas.width - 12, canvas.height - 12);
+      ctx.textAlign = "left";
+
+      // The score is hidden during play and only revealed on the
+      // Game Over screen (see drawGameOver below).
+      if (gameState === "gameover") {
+        drawGameOver();
+      }
+    }
+
+    function drawStartScreen() {
+      const cx = canvas.width / 2;
+
+      // Soft storybook sky (gentle blue easing into warm cream)
+      const sky = ctx.createLinearGradient(0, 0, 0, GROUND_Y);
+      sky.addColorStop(0, "#a9dcef");
+      sky.addColorStop(0.6, "#dff0e6");
+      sky.addColorStop(1, "#ffe7d2");
+      ctx.fillStyle = sky;
+      ctx.fillRect(0, 0, canvas.width, GROUND_Y);
+
+      // Soft sun glow behind the title (calm, not spinning)
+      const glow = ctx.createRadialGradient(cx, 150, 20, cx, 150, 270);
+      glow.addColorStop(0, "rgba(255,247,216,0.7)");
+      glow.addColorStop(1, "rgba(255,247,216,0)");
+      ctx.fillStyle = glow;
+      ctx.fillRect(0, 0, canvas.width, GROUND_Y);
+
+      // Gentle grassy ground
+      ctx.fillStyle = "#7bb36a";
+      ctx.fillRect(0, GROUND_Y, canvas.width, canvas.height - GROUND_Y);
+      ctx.fillStyle = "#6aa15c";
+      ctx.fillRect(0, GROUND_Y, canvas.width, 3);
+
+      // A distant, muted Victoria skyline (characteristic buildings + trees)
+      drawCityscape(GROUND_Y);
+
+      // Two big, clearly-labelled landmarks, arranged OFF-CENTRE so Daisy's
+      // centred face never covers them: Parliament left, the Empress right.
+      drawLegislature(190, GROUND_Y, 0.82);
+      drawEmpress(760, GROUND_Y, 1.0, true);
+
+      // Drifting petals (gentle)
+      drawPetals();
+
+      // Close-up of Daisy's happy face, tongue lolling out to the side
+      const fbob = Math.sin(uiTick * 0.06) * 3; // calm bob
+      drawCorgiFace(cx, 296 + fbob, 2.0, 1);
+
+      // Storybook title
+      drawTitle(cx, 110);
+
+      // Gentle start prompt on the ground
+      ctx.textAlign = "center";
+      ctx.font = "bold 22px Arial";
+      const a = 0.6 + 0.4 * (0.5 + 0.5 * Math.sin(uiTick * 0.08));
+      ctx.fillStyle = "rgba(70,50,35,0.45)";
+      ctx.fillText("Press SPACE to start", cx + 2, canvas.height - 26);
+      ctx.fillStyle = "rgba(255,247,232," + a + ")";
+      ctx.fillText("Press SPACE to start", cx, canvas.height - 26);
+
+      ctx.textAlign = "left";
+    }
+
+    // The game's title, drawn storybook-style (soft serif, warm palette).
+    function drawTitle(cx, y) {
+      ctx.save();
+      ctx.translate(cx, y);
+      const sc = 1 + 0.02 * Math.sin(uiTick * 0.06); // gentle breathe
+      ctx.scale(sc, sc);
+      ctx.textAlign = "center";
+      ctx.font = "900 78px Georgia, 'Times New Roman', serif";
+      ctx.lineJoin = "round";
+      ctx.fillStyle = "rgba(120,80,50,0.22)";          // soft shadow
+      ctx.fillText("Daisy", 3, 5);
+      ctx.lineWidth = 8;                                // warm brown outline
+      ctx.strokeStyle = "#8a5a3a";
+      ctx.strokeText("Daisy", 0, 0);
+      const g = ctx.createLinearGradient(0, -44, 0, 26); // cream → soft gold
+      g.addColorStop(0, "#fff6e2");
+      g.addColorStop(1, "#ffd9a3");
+      ctx.fillStyle = g;
+      ctx.fillText("Daisy", 0, 0);
+      ctx.restore();
+
+      // subtitle ribbon (soft coral)
+      const bw = 300, bh = 30, bx = cx - bw / 2, by = y + 22;
+      roundRectPath(bx, by, bw, bh, 14);
+      ctx.fillStyle = "#e79aa6";
+      ctx.fill();
+      ctx.lineWidth = 2; ctx.strokeStyle = "#fff4ea"; ctx.stroke();
+      ctx.fillStyle = "#5a3326";
+      ctx.font = "bold 19px Georgia, 'Times New Roman', serif";
+      ctx.textAlign = "center";
+      ctx.fillText("Lost in Victoria", cx, by + 21);
+      ctx.textAlign = "left";
+    }
+
+    // Gently drifting cherry-blossom petals.
+    function drawPetals() {
+      for (let i = 0; i < 16; i++) {
+        const speed = 0.4 + (i % 3) * 0.18;
+        const x = (i * 167 + Math.sin((uiTick + i * 20) * 0.02) * 22) % (canvas.width + 20);
+        const y = (i * 73 + uiTick * speed) % (GROUND_Y + 10);
+        ctx.fillStyle = (i % 2 === 0) ? "#ffc9dd" : "#ffe6ef";
+        ctx.fillRect(x, y, 6, 5);
+      }
+    }
+
+    // A muted distant skyline for the title screen: characteristic
+    // downtown buildings of varied heights, plus a few trees. Kept faint
+    // so it sets the scene without competing with the title or Daisy.
+    function drawCityscape(baseY) {
+      ctx.save();
+      ctx.globalAlpha = 0.45;
+      const tops = [44, 68, 52, 84, 60, 92, 50, 72, 58, 80, 46, 66, 56];
+      const cw = 78;
+      for (let i = 0; i < tops.length; i++) {
+        const x = i * cw - 30, hh = tops[i];
+        ctx.fillStyle = (i % 2 === 0) ? "#9fb0c4" : "#abb9ca";
+        ctx.fillRect(x, baseY - hh, cw - 10, hh);
+        ctx.fillStyle = "rgba(255,255,255,0.45)";
+        const rows = Math.floor(hh / 18);
+        for (let r = 0; r < rows; r++)
+          for (let c = 0; c < 2; c++)
+            ctx.fillRect(x + 10 + c * 22, baseY - hh + 12 + r * 18, 8, 9);
+      }
+      // a few trees dotted along the base
+      for (let i = 0; i < 6; i++) {
+        const tx = 90 + i * 165;
+        ctx.fillStyle = "#6b4a2b"; ctx.fillRect(tx - 2, baseY - 16, 4, 16);
+        ctx.fillStyle = "#6fae5e"; ctx.fillRect(tx - 11, baseY - 30, 22, 16);
+      }
+      ctx.restore();
+    }
+
+    // ---- The level map screen ----
+    // A stylized pixel map of downtown Victoria, drawn to be recognizable:
+    // the hook-shaped Inner Harbour, the Strait of Juan de Fuca to the
+    // south, little landmarks (Parliament Buildings, the Empress, the
+    // Johnson St Bridge), Beacon Hill Park, and the downtown grid. James
+    // Bay (this weekend's level) is highlighted as the SELECTED level.
+    function drawMapScreen() {
+      const pulse = (Math.sin(uiTick / 12) + 1) / 2; // 0..1, drives the glow
+
+      // Panel geometry
+      const mx = 40, my = 64;
+      const mw = canvas.width - 80;
+      const mh = canvas.height - 128;
+      // Helpers: turn a 0..1 fraction of the map into an actual pixel
+      // position (fx/fy) or size (sw/sh). Keeps the layout easy to read.
+      const fx = function (f) { return mx + mw * f; };
+      const fy = function (f) { return my + mh * f; };
+      const sw = function (f) { return mw * f; };
+      const sh = function (f) { return mh * f; };
+
+      // Background behind the panel
+      ctx.fillStyle = "#bcd4e6";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // LAND base
+      ctx.fillStyle = "#cfe3a6";
+      ctx.fillRect(mx, my, mw, mh);
+
+      // ---- WATER ----
+      const WATER = "#4f9fd0";
+      ctx.fillStyle = WATER;
+      // West approach (Outer Harbour) down the left side
+      ctx.fillRect(mx, fy(0.30), sw(0.09), sh(0.70));
+      // Strait of Juan de Fuca along the south, with a stepped coastline
+      ctx.fillRect(mx, fy(0.80), mw, sh(0.20));
+      ctx.fillRect(mx, fy(0.76), sw(0.45), sh(0.06));
+      // Inner Harbour — entrance arm reaching in from the west...
+      ctx.fillRect(fx(0.06), fy(0.30), sw(0.40), sh(0.14));
+      // ...then the basin hooking south (the harbour's signature shape)
+      ctx.fillRect(fx(0.32), fy(0.30), sw(0.16), sh(0.30));
+      ctx.fillRect(fx(0.40), fy(0.52), sw(0.10), sh(0.08)); // causeway notch
+
+      // ---- DOWNTOWN building blocks (northeast) ----
+      ctx.fillStyle = "#b8a98c";
+      for (let bx = 0; bx < 5; bx++) {
+        for (let by = 0; by < 3; by++) {
+          ctx.fillRect(fx(0.56) + bx * sw(0.07), fy(0.12) + by * sh(0.10), sw(0.045), sh(0.06));
+        }
+      }
+
+      // ---- BEACON HILL PARK (southeast, on the coast) ----
+      ctx.fillStyle = "#7bb36a";
+      ctx.fillRect(fx(0.62), fy(0.60), sw(0.26), sh(0.16));
+      ctx.fillStyle = "#3e7d3a"; // trees
+      for (let t = 0; t < 4; t++) {
+        ctx.fillRect(fx(0.65) + t * sw(0.05), fy(0.64), sw(0.02), sh(0.05));
+      }
+
+      // ---- LANDMARKS ----
+      // Empress Hotel (ivy-green block on the harbour's east shore)
+      ctx.fillStyle = "#6f7a52";
+      ctx.fillRect(fx(0.50), fy(0.44), sw(0.07), sh(0.10));
+      // Parliament Buildings (grey block + green dome, south harbour shore)
+      const pgx = fx(0.36), pgy = fy(0.57);
+      ctx.fillStyle = "#9aa0a6";
+      ctx.fillRect(pgx, pgy, sw(0.08), sh(0.05));
+      ctx.fillStyle = "#4a8c7a";
+      ctx.fillRect(pgx + sw(0.03), pgy - sh(0.04), sw(0.02), sh(0.045)); // dome
+      // Johnson St Bridge (steel-blue mark at the north harbour entrance)
+      ctx.fillStyle = "#3a6ea5";
+      ctx.fillRect(fx(0.30), fy(0.255), sw(0.03), sh(0.05));
+
+      // ---- LEVEL MARKERS ----
+      // Every level gets a dot + label; the highlighted one (selectedLevel)
+      // gets a pulsing gold halo. Only James Bay is playable for now.
+      MAP_LEVELS.forEach(function (lv, idx) {
+        const px = fx(lv.fx), py = fy(lv.fy);
+        const isSel = idx === selectedLevel;
+
+        if (isSel) {
+          const halo = 18 + pulse * 7;
+          ctx.fillStyle = "rgba(255, 210, 70, " + (0.30 + pulse * 0.4) + ")";
+          ctx.fillRect(px - halo, py - halo * 0.7, halo * 2, halo * 1.4);
+        }
+
+        // Marker block: red+white if playable, grey if locked
+        if (lv.available) {
+          ctx.fillStyle = "#d62828";
+          ctx.fillRect(px - 7, py - 7, 14, 14);
+          ctx.strokeStyle = "#ffffff";
+          ctx.lineWidth = 2;
+          ctx.strokeRect(px - 7, py - 7, 14, 14);
+          ctx.lineWidth = 1;
+        } else {
+          ctx.fillStyle = "#6b6b58";
+          ctx.fillRect(px - 5, py - 5, 10, 10);
+        }
+
+        // Label with a readable backing pill (so it's clear over any map feature)
+        ctx.textAlign = "center";
+        const fs = isSel ? 15 : 12;
+        ctx.font = "bold " + fs + "px Arial";
+        const tw = ctx.measureText(lv.name).width;
+        const ly = py - (isSel ? 16 : 12);
+        roundRectPath(px - tw / 2 - 6, ly - fs + 2, tw + 12, fs + 7, 6);
+        ctx.fillStyle = "rgba(255,255,255,0.88)";
+        ctx.fill();
+        ctx.fillStyle = isSel ? "#8a1a1a" : "#34342a";
+        ctx.fillText(lv.name, px, ly);
+
+        // Status under the highlighted level
+        if (isSel && lv.available) {
+          ctx.fillStyle = "#b02020";
+          ctx.font = "bold 13px Arial";
+          ctx.fillText("► SELECTED ◄", px, py + 28);
+        } else if (isSel && !lv.available) {
+          ctx.fillStyle = "#8a6d3b";
+          ctx.font = "bold 12px Arial";
+          ctx.fillText("🔒 locked", px, py + 24);
+        }
+      });
+
+      // ---- Panel border (drawn last so it frames everything) ----
+      ctx.strokeStyle = "#5a4a2a";
+      ctx.lineWidth = 4;
+      ctx.strokeRect(mx, my, mw, mh);
+      ctx.lineWidth = 1;
+
+      // ---- Title and prompt ----
+      ctx.fillStyle = "#1b3a4b";
+      ctx.font = "bold 30px Arial";
+      ctx.fillText("Downtown Victoria", canvas.width / 2, 44);
+
+      // Either the "not available" note, or the controls hint
+      const sel = MAP_LEVELS[selectedLevel];
+      if (performance.now() < mapMsgUntil) {
+        ctx.fillStyle = "#c0392b";
+        ctx.font = "bold 20px Arial";
+        ctx.fillText("“" + sel.name + "” is not available yet", canvas.width / 2, canvas.height - 15);
+      } else {
+        ctx.fillStyle = "#1b3a4b";
+        ctx.font = "16px Arial";
+        ctx.fillText("← → choose level     SPACE to select", canvas.width / 2, canvas.height - 15);
+      }
+
+      ctx.textAlign = "left"; // reset
+    }
+
+    // Format seconds as m:ss (e.g. 83 -> "1:23").
+    function formatTime(sec) {
+      const s = Math.max(0, Math.round(sec));
+      const m = Math.floor(s / 60), r = s % 60;
+      return m + ":" + (r < 10 ? "0" : "") + r;
+    }
+
+    function drawGameOver() {
+      const cx = canvas.width / 2;
+      const cy = canvas.height / 2;
+      const prog = Math.max(0, Math.min(1, elapsed / LEVEL_SECONDS));
+      const pct = Math.round(prog * 100);
+
+      ctx.fillStyle = "rgba(0, 0, 0, 0.62)";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 48px Arial";
+      ctx.fillText("Game Over", cx, cy - 86);
+
+      // How far the player got toward finishing James Bay
+      ctx.fillStyle = "#ffe066";
+      ctx.font = "bold 22px Arial";
+      ctx.fillText("You reached " + pct + "% of James Bay", cx, cy - 40);
+
+      // Progress bar showing how much of the level was cleared
+      const bw = 280, bh = 12, bx = cx - bw / 2, by = cy - 8;
+      roundRectPath(bx, by, bw, bh, bh / 2);
+      ctx.fillStyle = "rgba(255,255,255,0.2)";
+      ctx.fill();
+      if (prog > 0) {
+        ctx.save();
+        roundRectPath(bx, by, Math.max(bh, bw * prog), bh, bh / 2);
+        ctx.clip();
+        const grad = ctx.createLinearGradient(bx, 0, bx + bw, 0);
+        grad.addColorStop(0, "#5fb86a");
+        grad.addColorStop(0.75, "#86c75f");
+        grad.addColorStop(1, "#f2c14e");
+        ctx.fillStyle = grad;
+        ctx.fillRect(bx, by, bw, bh);
+        ctx.restore();
+      }
+
+      // Score + best
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 22px Arial";
+      ctx.fillText("Score: " + score, cx, cy + 36);
+      ctx.font = "16px Arial";
+      if (score >= highScore && score > 0) {
+        ctx.fillStyle = "#ffe066";
+        ctx.fillText("⭐ New Best! ⭐", cx, cy + 60);
+      } else {
+        ctx.fillText("Best: " + highScore, cx, cy + 60);
+      }
+
+      // Restart prompt
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "16px Arial";
+      ctx.fillText("Press SPACE or click to try again", cx, cy + 92);
+
+      ctx.textAlign = "left"; // reset
+    }
+
+    // ---- A happy, front-facing pixel corgi face (for the win screen) ----
+    // cx, cy = center of the face; s = scale (1 = base size).
+    function drawCorgiFace(cx, cy, s, tongueSide) {
+      s = s || 1;
+      const TAN = "#E8923A", WHITE = "#FBEFD8", DARK = "#33270f";
+      const PINK = "#f0a8a0", TONGUE = "#e8617a";
+      // Helper: a rectangle placed relative to the face center, scaled by s.
+      function R(rx, ry, rw, rh, c) {
+        ctx.fillStyle = c;
+        ctx.fillRect(cx + rx * s, cy + ry * s, rw * s, rh * s);
+      }
+      // Ears (tan) with pink inner
+      R(-50, -52, 26, 34, TAN);
+      R(24, -52, 26, 34, TAN);
+      R(-44, -44, 12, 18, PINK);
+      R(32, -44, 12, 18, PINK);
+      // Head
+      R(-44, -30, 88, 66, TAN);
+      // White muzzle
+      R(-28, -2, 56, 38, WHITE);
+      // Cheek blushes
+      R(-46, 8, 12, 12, PINK);
+      R(34, 8, 12, 12, PINK);
+      // Eyes (big and bright) with little glints
+      R(-26, -16, 14, 16, DARK);
+      R(12, -16, 14, 16, DARK);
+      R(-22, -12, 5, 5, WHITE);
+      R(16, -12, 5, 5, WHITE);
+      // Nose
+      R(-7, 0, 14, 10, DARK);
+      // Open, smiling mouth with upturned corners
+      R(-15, 12, 30, 14, DARK);
+      R(-19, 10, 6, 6, DARK);
+      R(13, 10, 6, 6, DARK);
+      // Tongue — centred by default, or lolling out to one side
+      if (!tongueSide) {
+        R(-7, 22, 14, 10, TONGUE);
+      } else {
+        R(-6, 20, 12, 7, TONGUE);                        // base at the mouth
+        R(tongueSide > 0 ? 5 : -15, 23, 10, 13, TONGUE); // hangs out to the side
+      }
+    }
+
+    // ---- A pixel heart (used for pickups and the lives HUD) ----
+    // x, y = top-left; s = overall size; color optional. Drawn from a small
+    // grid so it reads clearly as a heart.
+    const HEART_ROWS = [
+      [0, 1, 1, 0, 1, 1, 0],
+      [1, 1, 1, 1, 1, 1, 1],
+      [1, 1, 1, 1, 1, 1, 1],
+      [0, 1, 1, 1, 1, 1, 0],
+      [0, 0, 1, 1, 1, 0, 0],
+      [0, 0, 0, 1, 0, 0, 0]
+    ];
+    function drawHeart(x, y, s, color) {
+      const cols = 7;
+      const u = s / cols;
+      for (let r = 0; r < HEART_ROWS.length; r++) {
+        for (let c = 0; c < cols; c++) {
+          if (HEART_ROWS[r][c]) {
+            ctx.fillStyle = color || "#e23636";
+            ctx.fillRect(x + c * u, y + r * u, u + 0.6, u + 0.6);
+          }
+        }
+      }
+      // a small white glint for a little shine
+      ctx.fillStyle = "rgba(255,255,255,0.7)";
+      ctx.fillRect(x + u * 1.4, y + u * 1.4, u * 0.9, u * 0.9);
+    }
+
+    // ---- A cartoon "OW!" impact burst (shown the instant Daisy is hit) ----
+    function drawImpact(cx, cy) {
+      const spikes = 8;
+      ctx.fillStyle = "#ffd23f";
+      ctx.beginPath();
+      for (let i = 0; i < spikes * 2; i++) {
+        const r = i % 2 === 0 ? 36 : 18;
+        const a = (Math.PI * i) / spikes;
+        const px = cx + Math.cos(a) * r;
+        const py = cy + Math.sin(a) * r;
+        if (i === 0) ctx.moveTo(px, py); else ctx.lineTo(px, py);
+      }
+      ctx.closePath();
+      ctx.fill();
+      ctx.fillStyle = "#e23636";
+      ctx.font = "bold 16px Arial";
+      ctx.textAlign = "center";
+      ctx.fillText("OW!", cx, cy + 5);
+      ctx.textAlign = "left";
+    }
+
+    // ---- James Bay obstacle art (simple, colourful, distinct shapes) ----
+    function drawObstacle(o) {
+      if (o.type === "tourists") drawTourists(o);
+      else if (o.type === "dogwalker") drawDogWalker(o);
+      else if (o.type === "carriage") drawCarriage(o);
+      else if (o.type === "car") drawCar(o);
+      else if (o.type === "senior") drawSenior(o);
+      else drawDog(o);
+    }
+
+    // A person walking (or running) a dog on a leash — harmless street life.
+    function drawDogWalker(o) {
+      const x = o.x, y = o.y, w = o.width, h = o.height;
+      const coat = o.coat || "#5aa0c0";
+      const pxc = x + w * 0.72;
+      const swing = Math.floor((frameCount + (o.phase || 0) * 10) / (o.running ? 4 : 8)) % 2 === 0;
+      const lean = o.running ? 4 : 0; // runners lean forward (to the left)
+
+      // person
+      ctx.fillStyle = "#33415c"; // legs (stride apart when running)
+      if (swing) {
+        ctx.fillRect(pxc - 8, y + h - 20, 5, 20);
+        ctx.fillRect(pxc + 3, y + h - 20, 5, 20);
+      } else {
+        ctx.fillRect(pxc - 5, y + h - 20, 5, 20);
+        ctx.fillRect(pxc + 1, y + h - 20, 5, 20);
+      }
+      ctx.fillStyle = coat; // coat
+      ctx.fillRect(pxc - 9 - lean, y + 18, 18, h - 38);
+      ctx.fillStyle = "#e8b48a"; // head (leans forward when running)
+      ctx.fillRect(pxc - 7 - lean, y + 4, 14, 14);
+      ctx.fillStyle = "#3a2a1a"; // hair
+      ctx.fillRect(pxc - 7 - lean, y + 2, 14, 5);
+      ctx.fillStyle = coat; // arm reaching to the leash
+      ctx.fillRect(pxc - 16 - lean, y + 24, 12, 4);
+
+      // the dog out front (left); runners' dogs are mid-stride too
+      const dW = 30, dH = 22, dX = x, dY = y + h - dH + (o.running && swing ? -2 : 0);
+      drawDogBody(dX, dY, dW, dH, o.dogColor || "#6b5030", -1);
+
+      // leash
+      ctx.strokeStyle = "#7a4a2b"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(pxc - 16 - lean, y + 26);
+      ctx.lineTo(dX + dW - 6, dY + 4);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+    }
+
+    // A group of 1–4 tourists in sun hats; when stopped, one snaps a photo.
+    function drawTourists(o) {
+      const x = o.x, y = o.y, w = o.width, h = o.height;
+      const skin = "#e8b48a";
+      const shirts = ["#e63946", "#3a86c8", "#f4a261", "#4caa72"];
+      const count = o.count || 2;
+      const pw = w / count;
+      for (let i = 0; i < count; i++) {
+        const cx = x + i * pw + pw / 2;
+        ctx.fillStyle = "#33415c"; // legs
+        ctx.fillRect(cx - 7, y + h - 18, 5, 18);
+        ctx.fillRect(cx + 2, y + h - 18, 5, 18);
+        ctx.fillStyle = shirts[i % shirts.length]; // shirt
+        ctx.fillRect(cx - 9, y + 18, 18, h - 36);
+        ctx.fillStyle = skin; // head
+        ctx.fillRect(cx - 7, y + 2, 14, 14);
+        ctx.fillStyle = "#f4d35e"; // sun hat
+        ctx.fillRect(cx - 10, y, 20, 5);
+      }
+      // When stopped, the front tourist holds up a camera with a blinking flash
+      if (o.action === "stop") {
+        const camX = x + w - 14, camY = y + 20;
+        ctx.fillStyle = "#222";
+        ctx.fillRect(camX, camY, 12, 9);
+        ctx.fillStyle = "#9bd1ff"; // lens
+        ctx.fillRect(camX + 4, camY + 2, 5, 5);
+        if (Math.floor(frameCount / 8) % 2 === 0) { // flash blink
+          ctx.fillStyle = "rgba(255,255,200,0.95)";
+          ctx.fillRect(camX + 12, camY - 3, 6, 6);
+        }
+      }
+    }
+
+    // An elegant open WHITE horse-drawn carriage. The white canopy on top
+    // is the standable surface; a top-hatted driver holds the reins.
+    function drawCarriage(o) {
+      const x = o.x, y = o.y, w = o.width, h = o.height;
+      const wheelY = y + h - 14;
+      const tubX = x + w * 0.36, tubW = w * 0.58;
+
+      // White canopy = the flat roof Daisy stands on (its top is o.y)
+      ctx.fillStyle = "#ffffff";
+      ctx.fillRect(tubX - 6, y, tubW + 12, 12);
+      ctx.fillStyle = "#e7e7ee"; // canopy support posts
+      ctx.fillRect(tubX, y + 12, 4, h * 0.36);
+      ctx.fillRect(tubX + tubW - 4, y + 12, 4, h * 0.36);
+
+      // Open white tub (passenger body) lower down
+      const tubTop = y + h * 0.5;
+      const tubH = h - (tubTop - y) - 10;
+      ctx.fillStyle = "#fbfbfd";
+      ctx.fillRect(tubX, tubTop, tubW, tubH);
+      ctx.fillStyle = "#d6d8e2"; // seat back (open interior)
+      ctx.fillRect(tubX + 4, tubTop - 10, tubW - 8, 12);
+      ctx.fillStyle = "#caa24a"; // gold trim
+      ctx.fillRect(tubX, tubTop + tubH - 4, tubW, 3);
+
+      // Driver up front with a bowler hat
+      const dvX = x + w * 0.24;
+      ctx.fillStyle = "#3a3a3a";                       // coat
+      ctx.fillRect(dvX, y + h * 0.34, 12, 18);
+      ctx.fillStyle = "#e8b48a";                       // head
+      ctx.fillRect(dvX + 1, y + h * 0.34 - 8, 10, 8);
+      ctx.fillStyle = "#1a1a1a";                       // bowler hat
+      ctx.fillRect(dvX - 1, y + h * 0.34 - 11, 14, 3);
+      ctx.fillRect(dvX + 1, y + h * 0.34 - 16, 10, 6);
+
+      // Horse (front/left)
+      ctx.fillStyle = "#6b4a2b";
+      ctx.fillRect(x, y + h * 0.52, w * 0.20, h * 0.30);   // body
+      ctx.fillRect(x - 4, y + h * 0.36, 13, 22);           // neck/head
+      ctx.fillStyle = "#4a3018";
+      ctx.fillRect(x - 4, y + h * 0.36, 13, 5);            // mane
+      ctx.fillStyle = "#5a3a1f";
+      ctx.fillRect(x + 3, y + h - 16, 5, 16);              // legs
+      ctx.fillRect(x + w * 0.15, y + h - 16, 5, 16);
+
+      // Reins from the driver's hands to the horse
+      ctx.strokeStyle = "#3a2a1a"; ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(dvX, y + h * 0.40);
+      ctx.lineTo(x + 7, y + h * 0.44);
+      ctx.stroke();
+      ctx.lineWidth = 1;
+
+      // Big white wagon wheels that roll as the carriage moves
+      const wAngle = -worldX / 17; // ties spoke rotation to distance travelled
+      drawWagonWheel(tubX + 18, wheelY, 17, wAngle);
+      drawWagonWheel(tubX + tubW - 18, wheelY, 17, wAngle);
+    }
+
+    // A passing car — a platform like the carriage. Colour & size vary.
+    function drawCar(o) {
+      const x = o.x, y = o.y, w = o.width, h = o.height;
+      const wheelY = y + h - 5;
+      // Cabin (its flat top at o.y is the standable roof)
+      ctx.fillStyle = o.color;
+      ctx.fillRect(x + w * 0.20, y, w * 0.60, h * 0.55);
+      // Lower body
+      ctx.fillRect(x, y + h * 0.42, w, h * 0.42);
+      // Windows
+      ctx.fillStyle = "#cdeaf7";
+      ctx.fillRect(x + w * 0.24, y + 6, w * 0.22, h * 0.34);
+      ctx.fillRect(x + w * 0.52, y + 6, w * 0.22, h * 0.34);
+      // Headlight + tail light
+      ctx.fillStyle = "#ffe9a8";
+      ctx.fillRect(x, y + h * 0.5, 5, 7);
+      ctx.fillStyle = "#c0392b";
+      ctx.fillRect(x + w - 4, y + h * 0.5, 4, 7);
+      // Wheels
+      drawWheel(x + w * 0.22, wheelY, 9);
+      drawWheel(x + w * 0.78, wheelY, 9);
+    }
+
+    function drawWheel(cx, cy, r) {
+      ctx.fillStyle = "#2a2a2a";
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#6b4a2b"; // wooden/alloy hub
+      ctx.beginPath(); ctx.arc(cx, cy, r * 0.45, 0, Math.PI * 2); ctx.fill();
+      ctx.fillStyle = "#2a2a2a";
+      ctx.beginPath(); ctx.arc(cx, cy, r * 0.15, 0, Math.PI * 2); ctx.fill();
+    }
+
+    // A big white wagon wheel: white fill, dark rim, spokes (which rotate
+    // via `angle`), and a hub.
+    function drawWagonWheel(cx, cy, r, angle) {
+      angle = angle || 0;
+      ctx.fillStyle = "#f5f5f0";
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.fill();
+      ctx.strokeStyle = "#2b2b2b"; ctx.lineWidth = 2.5;
+      ctx.beginPath(); ctx.arc(cx, cy, r, 0, Math.PI * 2); ctx.stroke();
+      ctx.lineWidth = 2; // spokes (rotate with travel)
+      for (let k = 0; k < 8; k++) {
+        const a = angle + k * Math.PI / 4;
+        ctx.beginPath();
+        ctx.moveTo(cx, cy);
+        ctx.lineTo(cx + Math.cos(a) * (r - 2), cy + Math.sin(a) * (r - 2));
+        ctx.stroke();
+      }
+      ctx.fillStyle = "#2b2b2b"; // hub
+      ctx.beginPath(); ctx.arc(cx, cy, r * 0.2, 0, Math.PI * 2); ctx.fill();
+      ctx.lineWidth = 1;
+    }
+
+    // A small dog. Colour varies (not orange like Daisy); it faces the way
+    // it paces, can be stomped (then it topples over, like a senior).
+    function drawDog(o) {
+      if (!o.alive) {
+        ctx.save();
+        ctx.translate(o.x + o.width / 2, o.y + o.height * 0.7);
+        ctx.rotate(Math.min(1.5, o.deadTimer * 0.13)); // tip over
+        drawDogBody(-o.width / 2, -o.height * 0.7, o.width, o.height, o.color, o.dir || -1);
+        ctx.restore();
+        return;
+      }
+      drawDogBody(o.x, o.y, o.width, o.height, o.color, o.dir || -1);
+    }
+
+    function drawDogBody(x, y, w, h, C, dir) {
+      C = C || "#f0f0f0";
+      const DARK = "#2b2b2b";
+      const bodyTop = y + Math.round(h * 0.32);
+      const bodyH = Math.round(h * 0.5);
+      ctx.save();
+      if (dir < 0) { // art faces right; flip when pacing left
+        ctx.translate(x + w / 2, 0); ctx.scale(-1, 1); ctx.translate(-(x + w / 2), 0);
+      }
+      // crisp dark border so a white dog still reads against the pale scene
+      ctx.fillStyle = "#222";
+      ctx.fillRect(x - 1, bodyTop - 1, w + 2, bodyH + 2);
+      ctx.fillRect(x + w - 15, y - 1, 16, 18);
+      ctx.fillStyle = C;
+      ctx.fillRect(x, bodyTop, w, bodyH);
+      ctx.fillRect(x + w - 14, y, 14, 16);
+      ctx.fillStyle = DARK;
+      ctx.fillRect(x + w - 15, y - 2, 6, 8);   // ear
+      ctx.fillRect(x + w - 1, y + 6, 3, 3);    // nose
+      ctx.fillStyle = "#c0392b";
+      ctx.fillRect(x + w - 16, y + 12, 8, 3);  // collar
+      ctx.fillStyle = C;
+      ctx.fillRect(x + 3, y + h - 7, 4, 7);
+      ctx.fillRect(x + w - 13, y + h - 7, 4, 7);
+      ctx.fillRect(x - 4, bodyTop + 2, 6, 5);  // tail
+      ctx.restore();
+    }
+
+    // A senior with a cane. Stomp the head to defeat them; then they topple.
+    function drawSenior(o) {
+      const x = o.x, y = o.y, w = o.width, h = o.height;
+      if (!o.alive) {
+        ctx.save();
+        ctx.translate(x + w / 2, y + h * 0.7);
+        ctx.rotate(Math.min(1.4, o.deadTimer * 0.12)); // tip over
+        drawSeniorBody(-w / 2, -h * 0.7, w, h, true);
+        ctx.restore();
+        return;
+      }
+      drawSeniorBody(x, y, w, h, false);
+    }
+
+    function drawSeniorBody(x, y, w, h, dazed) {
+      const cx = x + w / 2;
+      ctx.fillStyle = "#5a5a66"; // trousers
+      ctx.fillRect(cx - 7, y + h - 16, 5, 16);
+      ctx.fillRect(cx + 2, y + h - 16, 5, 16);
+      ctx.fillStyle = "#8a7d6b"; // cardigan
+      ctx.fillRect(cx - 9, y + 16, 18, h - 32);
+      ctx.fillStyle = "#e8b48a"; // head
+      ctx.fillRect(cx - 7, y + 2, 14, 14);
+      ctx.fillStyle = "#dcdcdc"; // grey hair
+      ctx.fillRect(cx - 8, y, 16, 5);
+      ctx.fillStyle = "#333";
+      if (dazed) {
+        ctx.font = "10px Arial"; ctx.textAlign = "center";
+        ctx.fillText("x x", cx, y + 12);
+        ctx.textAlign = "left";
+      } else {
+        ctx.fillRect(cx - 4, y + 7, 3, 2); // glasses
+        ctx.fillRect(cx + 1, y + 7, 3, 2);
+      }
+      // A walker (zimmer frame) out front (left), so they clearly read as
+      // an elderly pedestrian. Two legs, a top handle, and little feet.
+      const fx = cx - 16; // front of the walker (to the left, the way they head)
+      ctx.strokeStyle = "#9a9aa2"; ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.moveTo(fx, y + 20); ctx.lineTo(fx, y + h);            // front post
+      ctx.moveTo(fx + 9, y + 22); ctx.lineTo(fx + 9, y + h);    // back post
+      ctx.moveTo(fx - 2, y + 20); ctx.lineTo(fx + 11, y + 20);  // top handle bar
+      ctx.moveTo(fx, y + h - 10); ctx.lineTo(fx + 9, y + h - 10); // cross bar
+      ctx.stroke();
+      ctx.fillStyle = "#6a6a72"; // feet
+      ctx.fillRect(fx - 2, y + h - 2, 4, 3);
+      ctx.fillRect(fx + 7, y + h - 2, 4, 3);
+      // a hand on the walker
+      ctx.fillStyle = "#e8b48a";
+      ctx.fillRect(cx - 12, y + 18, 6, 4);
+      ctx.lineWidth = 1;
+    }
+
+    // ---- The level-complete (win) screen ----
+    function drawComplete() {
+      const cx = canvas.width / 2;
+
+      // Festive background
+      ctx.fillStyle = "#fff2c8";
+      ctx.fillRect(0, 0, canvas.width, canvas.height);
+
+      // Falling confetti (uiTick makes it drift downward)
+      const colors = ["#e23636", "#2a9d8f", "#e9c46a", "#3a6ea5", "#d62828", "#7bbf5a"];
+      for (let i = 0; i < 28; i++) {
+        const x = (i * 71) % canvas.width;
+        const y = (i * 47 + uiTick * 2) % (canvas.height + 20);
+        ctx.fillStyle = colors[i % colors.length];
+        ctx.fillRect(x, y, 6, 10);
+      }
+
+      // Headline
+      ctx.textAlign = "center";
+      ctx.fillStyle = "#2e7d32";
+      ctx.font = "bold 46px Arial";
+      ctx.fillText("Level Complete!", cx, 88);
+      ctx.fillStyle = "#1b3a4b";
+      ctx.font = "20px Arial";
+      ctx.fillText("Daisy made it through James Bay!", cx, 120);
+
+      // Happy corgi face
+      drawCorgiFace(cx, 248, 1.4);
+
+      // Score + best
+      ctx.fillStyle = "#1b3a4b";
+      ctx.font = "bold 28px Arial";
+      ctx.fillText("Score: " + score, cx, canvas.height - 92);
+
+      ctx.font = "18px Arial";
+      if (score >= highScore && score > 0) {
+        ctx.fillStyle = "#c47f00";
+        ctx.fillText("⭐ New Best! ⭐", cx, canvas.height - 62);
+      } else {
+        ctx.fillText("Best: " + highScore, cx, canvas.height - 62);
+      }
+
+      ctx.fillStyle = "#1b3a4b";
+      ctx.font = "16px Arial";
+      ctx.fillText("Press SPACE to choose a level", cx, canvas.height - 30);
+
+      ctx.textAlign = "left"; // reset
+    }
+
+    // ---- The game loop ----
+    // This runs about 60 times per second: update, then draw, forever.
+    function gameLoop() {
+      update();
+      draw();
+      requestAnimationFrame(gameLoop);
+    }
+
+    gameLoop();
+  </script>
+</body>
+</html>
